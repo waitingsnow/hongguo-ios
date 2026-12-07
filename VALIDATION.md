@@ -1,5 +1,9 @@
 # iOS 验证记录
 
+## 上游 0.1.36–0.1.37
+
+上游记录了分集请求、画中画队列、横屏切集和收藏等检查，并注明了模拟器、设备和账号覆盖范围。原始结果见 [OOIUa/hongguo-ios 在本次合并基线的验证记录](https://github.com/OOIUa/hongguo-ios/blob/fa807c07acadf1a292066ab718f1ce83891c2cdc/VALIDATION.md)。
+
 ## 上游 0.1.35 / build 36（2026-12-02）
 
 - 使用 iOS 27.2 SDK 生成无签名 arm64 iPhone IPA，最低 iOS 17。网络、媒体、渐进播放、账号规则、片单、更新及更新源离线测试通过。

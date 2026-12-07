@@ -8,6 +8,8 @@ struct DanmakuFrameChecks {
     static func main() {
         checkScrolling()
         checkReducedMotion()
+        checkBlockedWordsDuringPause()
+        checkInteractionCounts()
         checkDuplicatePlaybackEvents()
         checkSettingsDriveTheSurface()
     }
@@ -32,12 +34,41 @@ struct DanmakuFrameChecks {
         ]), previousCursor: nil).items
 
         func draw(media: Double, host: Double, rate: Double = 1, speed: Double = 1, playing: Bool = true,
-                  reduceMotion: Bool = false) -> Frame {
+                  reduceMotion: Bool = false, blockedWords: [String] = []) -> Frame {
             let playback = clock.frame(mediaTime: media, hostTime: host, rate: rate, speed: speed, playing: playing)
             return Frame(timed: timed.frame(items: items, playback: playback, width: 300, fontSize: 15,
-                                            reduceMotion: reduceMotion) { _ in 44 },
+                                            reduceMotion: reduceMotion, blockedWords: blockedWords) { _ in 44 },
                          comments: CommentDanmaku.placements(at: playback, commentCount: 5, reduceMotion: reduceMotion))
         }
+    }
+
+    @MainActor
+    private static func checkInteractionCounts() {
+        func badge(_ source: EpisodeDanmakuSource, preview: EpisodeCommentPreview? = nil) -> String {
+            InteractionButtonIcon(symbol: "text.bubble", count: source.count(preview), lowerBound: source.isLowerBound).countText
+        }
+        let preview = EpisodeCommentPreview(items: [EpisodePreviewComment(id: "one", text: "弹幕", author: "")], totalCount: 30)
+        precondition(badge(.native(total: nil, minimum: 0)) == "—")
+        precondition(badge(.native(total: nil, minimum: 12)) == "12+")
+        precondition(badge(.native(total: 1_205, minimum: 12)) == "1.2k")
+        precondition(badge(.native(total: 0, minimum: 0)) == "0")
+        precondition(badge(.commentPreview, preview: preview) == "1" && preview.displayCount == 30)
+        print("PASS interaction counts: exact, lower bound, zero, unknown and playable preview count versus comment total")
+    }
+
+    @MainActor
+    private static func checkBlockedWordsDuringPause() {
+        let renderer = Renderer()
+        _ = renderer.draw(media: 0, host: 0)
+        _ = renderer.draw(media: 0.5, host: 0.5)
+        let before = renderer.draw(media: 1, host: 1)
+        precondition(before.timed.map(\.text) == ["early"])
+        let paused = renderer.draw(media: 1, host: 2, playing: false, blockedWords: ["EARLY"])
+        precondition(paused.timed.isEmpty)
+        _ = renderer.draw(media: 1, host: 3, blockedWords: ["EARLY", "next"])
+        let resumed = renderer.draw(media: 1.25, host: 3.25, blockedWords: ["EARLY", "next"])
+        precondition(resumed.timed.isEmpty)
+        print("PASS blocked words: updating the filter while paused removes visible text and filters new arrivals on resume")
     }
 
     @MainActor

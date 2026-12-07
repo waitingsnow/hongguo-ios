@@ -75,6 +75,11 @@ struct PlaybackRequest: Identifiable, Hashable {
 }
 
 @MainActor
+final class TabSelection: ObservableObject {
+    @Published var index = 0
+}
+
+@MainActor
 final class AppModel: ObservableObject {
     @Published var theme: AppTheme { didSet { UserDefaults.standard.set(theme.rawValue, forKey: "theme") } }
     /// nil until the user picks a mode; defaults to following the system appearance.
@@ -83,24 +88,40 @@ final class AppModel: ObservableObject {
     @Published var feedOnScreen = false
     @Published var autoNext: Bool { didSet { UserDefaults.standard.set(autoNext, forKey: "autoNext") } }
     @Published var automaticPictureInPicture: Bool { didSet { UserDefaults.standard.set(automaticPictureInPicture, forKey: "automaticPictureInPicture") } }
+    @Published var backgroundPlayback: Bool { didSet { UserDefaults.standard.set(backgroundPlayback, forKey: "backgroundPlayback") } }
+    @Published var portraitHideStatusBar: Bool { didSet { UserDefaults.standard.set(portraitHideStatusBar, forKey: "portraitHideStatusBar") } }
     @Published var preloadNext: Bool { didSet { UserDefaults.standard.set(preloadNext, forKey: "preloadNext") } }
     @Published var speed: Float { didSet { UserDefaults.standard.set(speed, forKey: "speed") } }
     /// 默认清晰度 for every new episode; the player's 清晰度 button changes it too, like the speed.
     @Published var quality: VideoQuality { didSet { UserDefaults.standard.set(quality.rawValue, forKey: "quality") } }
-    /// The same preference as `quality` in the string form used by `PlaybackQuality`.
-    var playbackQuality: String {
-        get { quality.rawValue }
-        set { quality = VideoQuality(rawValue: PlaybackQuality.normalize(newValue)) ?? .automatic }
-    }
     /// 官方弹幕参数；每一项单独落盘，键名与 Android 端同一语义（屏占比用千分数）。
     @Published var danmaku: DanmakuSettings { didSet { danmaku.store(in: .standard) } }
-    @Published var tab = 0
+    /// 横屏播放手势偏好；竖屏保持原有上下滑切集与长按后拖动调进度。
+    @Published var playerGestures: PlayerGestureSettings { didSet { playerGestures.store(in: .standard) } }
+    @Published private(set) var searchHistory: [String] {
+        didSet { UserDefaults.standard.set(searchHistory, forKey: "search_history") }
+    }
+    let tabSelection = TabSelection()
     @Published var systemDark = UITraitCollection.current.userInterfaceStyle == .dark
     @Published private(set) var playback: PlaybackRequest?
+    @Published private(set) var modalPlayback: PlaybackRequest?
+
     func showPlayback(_ request: PlaybackRequest) { playback = request }
     func hidePlayback(_ id: UUID) {
         if playback?.id == id { playback = nil }
     }
+
+    func presentModalPlayback(_ request: PlaybackRequest) {
+        modalPlayback = request
+        showPlayback(request)
+    }
+
+    func dismissModalPlayback() {
+        guard let request = modalPlayback else { return }
+        modalPlayback = nil
+        hidePlayback(request.id)
+    }
+
     @Published var openingDramaID: String?
     @Published var openError: String?
     private var openTask: Task<Void, Never>?
@@ -116,21 +137,24 @@ final class AppModel: ObservableObject {
     /// Applied to the window directly: `preferredColorScheme(nil)` does not reliably return to the system after an explicit value.
     var windowStyle: UIUserInterfaceStyle { currentMode == .system && !feedForcesDark ? .unspecified : (isDark ? .dark : .light) }
     private var windowScene: UIWindowScene? { UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first }
-    private var systemAppearanceRegistration: (any UITraitChangeRegistration)?
+    private var observingSystemAppearance = false
 
     func applyWindowStyle() {
         let style = windowStyle
         windowScene?.windows.forEach { $0.overrideUserInterfaceStyle = style }
+        if style == .unspecified { refreshSystemAppearance() }
     }
     /// The scene's traits ignore the windows' override, so this always reads the real system setting.
     func refreshSystemAppearance() {
-        systemDark = (windowScene?.traitCollection ?? UITraitCollection.current).userInterfaceStyle == .dark
+        let dark = (windowScene?.traitCollection ?? UITraitCollection.current).userInterfaceStyle == .dark
+        if dark != systemDark { systemDark = dark }
     }
     func startAppearanceTracking() {
         refreshSystemAppearance()
         applyWindowStyle()
-        guard systemAppearanceRegistration == nil, let windowScene else { return }
-        systemAppearanceRegistration = windowScene.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UIWindowScene, _: UITraitCollection) in
+        guard #available(iOS 17.0, *), !observingSystemAppearance, let windowScene else { return }
+        observingSystemAppearance = true
+        windowScene.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: UIWindowScene, _: UITraitCollection) in
             self?.refreshSystemAppearance()
         }
     }
@@ -143,13 +167,96 @@ final class AppModel: ObservableObject {
         defaults.register(defaults: ["autoNext": true])
         autoNext = defaults.bool(forKey: "autoNext")
         automaticPictureInPicture = defaults.object(forKey: "automaticPictureInPicture") as? Bool ?? true
+        backgroundPlayback = defaults.bool(forKey: "backgroundPlayback")
+        portraitHideStatusBar = defaults.bool(forKey: "portraitHideStatusBar")
         preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? false
         speed = PlaybackSpeed.normalize(defaults.float(forKey: "speed"))
-        quality = defaults.string(forKey: "quality").flatMap(VideoQuality.init) ?? .p1080
+        quality = defaults.string(forKey: "quality").flatMap(VideoQuality.init)
+            ?? defaults.string(forKey: "playbackQuality").flatMap { VideoQuality(rawValue: PlaybackQuality.normalize($0)) }
+            ?? .p1080
         danmaku = DanmakuSettings.load(from: defaults)
+        playerGestures = PlayerGestureSettings.load(from: defaults)
+        searchHistory = (defaults.stringArray(forKey: "search_history") ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .prefix(15)
+            .map { $0 }
+    }
+
+    func recordSearchHistory(_ query: String) {
+        let clean = String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+        guard !clean.isEmpty else { return }
+        var next = searchHistory.filter { $0.caseInsensitiveCompare(clean) != .orderedSame }
+        next.insert(clean, at: 0)
+        searchHistory = Array(next.prefix(15))
+    }
+
+    func removeSearchHistory(_ term: String) {
+        searchHistory.removeAll { $0 == term }
+    }
+
+    func clearSearchHistory() {
+        searchHistory = []
     }
 
     func setDanmaku(_ next: DanmakuSettings) { danmaku = next.normalized() }
+
+    func progress(for id: String) -> LibraryEntry? { latestProgress(for: id) }
+
+    /// Unified favorite state: guest uses device storage; signed-in merges cloud and pre-login device favorites.
+    func isFavorite(_ drama: Drama) -> Bool {
+        let account = AccountService.shared
+        return library.isFavorite(drama) || (account.historyOwner != nil && account.isFavorite(drama))
+    }
+
+    func isFavoriteBusy(_ drama: Drama) -> Bool {
+        AccountService.shared.favoriteBusyIDs.contains(drama.id)
+    }
+
+    func isFavoritePending(_ drama: Drama) -> Bool {
+        AccountService.shared.pendingFavorites.contains(drama.id)
+    }
+
+    var visibleFavorites: [LibraryEntry] {
+        let account = AccountService.shared
+        guard let owner = account.historyOwner else { return library.favorites }
+        let history = library.visibleHistory(owner: owner, cloud: account.history)
+        return library.visibleFavorites(cloud: account.favorites, progress: history)
+    }
+
+    /// Toggles the single unified favorite: signed-in writes go to cloud; removing clears both cloud and local.
+    func toggleFavorite(_ drama: Drama) {
+        let account = AccountService.shared
+        if account.pendingFavorites.contains(drama.id) {
+            Task { await account.refresh() }
+            return
+        }
+        if isFavorite(drama) {
+            removeFavorite(drama)
+        } else if account.authenticated {
+            Task { await account.setFavorite(drama, add: true) }
+        } else {
+            library.toggleFavorite(drama)
+        }
+    }
+
+    func removeFavorite(_ drama: Drama) {
+        let account = AccountService.shared
+        let onDevice = library.isFavorite(drama)
+        let inAccount = account.historyOwner != nil && (account.isFavorite(drama) || account.pendingFavorites.contains(drama.id))
+        if onDevice { library.removeFavorite(id: drama.id) }
+        if inAccount {
+            if account.authenticated {
+                Task { await account.setFavorite(drama, add: false) }
+            } else if !onDevice {
+                openError = "当前未连接红果账号，请重新验证后再取消该收藏。"
+            }
+        }
+    }
+
+    func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil) {
+        play(detail, index: index, resume: resume, recordsLocalHistory: recordsLocalHistory, present: presentModalPlayback)
+    }
 
     func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil,
               sleepDeadline: ContinuousClock.Instant? = nil, present: (PlaybackRequest) -> Void) {
@@ -180,13 +287,17 @@ final class AppModel: ObservableObject {
         openPlayback(drama, resume: resume, present: present)
     }
 
+    func play(_ drama: Drama, resume: LibraryEntry? = nil) {
+        openPlayback(drama, resume: resume) { [weak self] in self?.presentModalPlayback($0) }
+    }
+
     @discardableResult
     func openPlayback(_ drama: Drama, resume: LibraryEntry? = nil, canPresent: @escaping @MainActor () -> Bool = { true },
                       sleepDeadline: @escaping @MainActor () -> ContinuousClock.Instant? = { nil },
                       present: @escaping @MainActor (PlaybackRequest) -> Void) -> Task<Void, Never> {
         openTask?.cancel()
         let ticket = UUID()
-        let sourceTab = tab
+        let sourceTab = tabSelection.index
         let owner = AccountService.shared.historyOwner
         openID = ticket
         openingDramaID = drama.id
@@ -194,6 +305,7 @@ final class AppModel: ObservableObject {
             defer {
                 if let self, self.openID == ticket {
                     self.openID = nil
+                    self.openTask = nil
                     self.openingDramaID = nil
                 }
             }
@@ -202,12 +314,13 @@ final class AppModel: ObservableObject {
                 let detail = try await DramaDetails.load(drama)
                 await progress
                 try Task.checkCancellation()
-                guard let self, self.openID == ticket, self.tab == sourceTab, canPresent(),
+                guard let self, self.openID == ticket, self.tabSelection.index == sourceTab, canPresent(),
                       AccountService.shared.historyOwner == owner else { return }
                 self.play(detail, resume: resume, recordsLocalHistory: true, sleepDeadline: sleepDeadline(), present: present)
             } catch is CancellationError { }
             catch {
-                if let self, self.openID == ticket, self.tab == sourceTab, !Task.isCancelled, canPresent() { self.openError = friendlyError(error) }
+                if let self, self.openID == ticket, self.tabSelection.index == sourceTab, !Task.isCancelled, canPresent(),
+                   AccountService.shared.historyOwner == owner { self.openError = friendlyError(error) }
             }
         }
         openTask = task
@@ -330,12 +443,16 @@ final class CatalogLoader: ObservableObject {
     /// Call as a row appears. Requests the next page once it is within 12 of the end, so it is in the list before the
     /// user gets there. A failed page waits for the retry button, so a dead network cannot turn scrolling into a loop.
     func itemAppeared(_ drama: Drama, load: () -> Void) {
-        if dramas.contains(where: { $0.id == drama.id }) {
-            coverAnchorID = drama.id
-            updateCoverPrefetch()
-        }
-        guard hasMore, error == nil, !isLoading, dramas.suffix(12).contains(where: { $0.id == drama.id }) else { return }
+        guard let index = dramas.firstIndex(where: { $0.id == drama.id }) else { return }
+        preloadCovers(after: index)
+        guard hasMore, error == nil, !isLoading, index >= dramas.count - 12 else { return }
         load()
+    }
+
+    func preloadCovers(after index: Int) {
+        guard dramas.indices.contains(index) else { return }
+        coverAnchorID = dramas[index].id
+        updateCoverPrefetch()
     }
 
     func setCoverPrefetchEnabled(_ enabled: Bool) {

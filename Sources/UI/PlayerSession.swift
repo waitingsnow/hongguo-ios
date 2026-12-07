@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import Combine
+import MediaPlayer
 import OSLog
 import UIKit
 
@@ -22,6 +23,7 @@ final class PlayerSession: ObservableObject {
     let detail: DramaDetail
     let app: AppModel
     let recordsLocalHistory: Bool
+    let sleepTimer = SleepTimerController()
     @Published private(set) var index: Int
     @Published private(set) var playID = UUID()
     @Published private(set) var player: AVPlayer?
@@ -39,7 +41,7 @@ final class PlayerSession: ObservableObject {
     @Published private(set) var endMessage: String?
     /// Transient notice shown once when a manually selected 清晰度 fell back to the closest available rendition.
     @Published private(set) var qualityNotice: String?
-    @Published private(set) var sleepTimerLabel = "关闭"
+    @Published private(set) var notice: String?
     @Published private(set) var pausedBySleepTimer = false
     let didPausePlayback = PassthroughSubject<Void, Never>()
     /// The picture's display size; zero until the first video format is known.
@@ -51,15 +53,14 @@ final class PlayerSession: ObservableObject {
     @Published var previewPosition: Double = 0
     private var requestTask: Task<Void, Never>?
     private var qualityNoticeTask: Task<Void, Never>?
+    private var noticeTask: Task<Void, Never>?
+    private var queueRecovery: Task<Void, Never>?
+    private var queueEndFallback: Task<Void, Never>?
     /// The 清晰度 the user just picked by hand; the next opened episode reports whether it had to fall back.
     private var qualityToCheck: VideoQuality?
     private var frameTask: Task<Void, Never>?
     private var seasonTask: Task<Void, Never>?
     private var seasonOpening: Task<Void, Never>?
-    private var sleepTimerTask: Task<Void, Never>?
-    private let sleepClock = ContinuousClock()
-    private var sleepDeadline: ContinuousClock.Instant?
-    private var stopsAtEpisodeEnd = false
     @Published private(set) var transitionFrame: UIImage?
     private var currentEpisode: OpenEpisode?
     private var currentStream: ProgressivePlayback? { currentEpisode?.stream }
@@ -77,6 +78,9 @@ final class PlayerSession: ObservableObject {
     private var handoff: FeedHandoff?
     private var periodic: Any?
     private var autoNextObservation: AnyCancellable?
+    private var remoteCommandTokens: [(MPRemoteCommand, Any)] = []
+    private static weak var nowPlayingOwner: PlayerSession?
+    private var pictureInPicture = false
     private var playerObservations: [NSKeyValueObservation] = []
     private var itemObservations: [NSKeyValueObservation] = []
     private var itemNotifications: [NSObjectProtocol] = []
@@ -113,7 +117,6 @@ final class PlayerSession: ObservableObject {
         detail = request.detail; index = request.index; initialPosition = request.position
         position = request.position; previewPosition = request.position
         recordsLocalHistory = request.recordsLocalHistory; self.app = app
-        sleepDeadline = request.sleepDeadline
         handoff = request.handoff
         lookahead = request.handoff?.lookahead ?? PlaybackLookahead()
         quality = app.quality
@@ -122,23 +125,35 @@ final class PlayerSession: ObservableObject {
         speedLocked = request.handoff?.speedLocked ?? false
         transitionFrame = request.handoff?.displayedFrame ?? PlaybackLookahead.frame(PlaybackTarget(detail, index: index, quality: quality))
         request.handoff?.displayedFrame = nil
+        sleepTimer.isActivelyPlaying = { [weak self] in
+            guard let self else { return false }
+            return !self.pausedByRequest && (self.isPlaying || self.buffering || (self.player?.rate ?? 0) > 0)
+        }
+        sleepTimer.onPauseRequested = { [weak self] in self?.pauseForSleep() }
+        sleepTimer.onAutoAdvancePolicyChanged = { [weak self] in
+            guard let self else { return }
+            self.updateEndAction(autoNext: self.app.autoNext)
+        }
+        sleepTimer.onNotice = { [weak self] text in self?.showNotice(text) }
+        if let deadline = request.sleepDeadline { sleepTimer.inherit(deadline) }
     }
 
     func start() {
-        guard !stopped else { return }
+        guard !stopped, autoNextObservation == nil else { return }
+        setupRemoteCommands()
         autoNextObservation = app.$autoNext.dropFirst().sink { [weak self] enabled in
             self?.updateEndAction(autoNext: enabled)
             Task { @MainActor in self?.finishPendingItemEnd() }
         }
         sessionNotifications.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in _ = self?.refreshSleepTimer() }
+            Task { @MainActor in _ = self?.pauseIfSleepTimerExpired() }
         })
         sessionNotifications.append(NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt).flatMap(AVAudioSession.InterruptionType.init)
             let options = AVAudioSession.InterruptionOptions(rawValue: note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0)
             Task { @MainActor in self?.interrupted(began: type == .began, shouldResume: options.contains(.shouldResume)) }
         })
-        if sleepDeadline != nil, sleepTimerTask == nil { scheduleSleepTimer() }
+        _ = pauseIfSleepTimerExpired()
         guard !pausedBySleepTimer else { return }
         if let live = handoff?.live {
             handoff?.live = nil
@@ -155,64 +170,29 @@ final class PlayerSession: ObservableObject {
 
     func setSleepTimer(minutes: Int?) {
         guard !stopped else { return }
-        if let minutes, minutes <= 0 { pauseForSleep(); return }
-        clearSleepTimer()
-        guard let minutes else { return }
-        let seconds = min(Int64(minutes), Int64.max / 60) * 60
-        sleepDeadline = sleepClock.now.advanced(by: .seconds(seconds))
-        scheduleSleepTimer()
-    }
-
-    private func scheduleSleepTimer() {
-        guard let nextUpdate = refreshSleepTimer() else { return }
-        let clock = sleepClock
-        sleepTimerTask = Task { [weak self] in
-            var nextUpdate = nextUpdate
-            while !Task.isCancelled {
-                do { try await clock.sleep(until: nextUpdate) } catch { return }
-                guard !Task.isCancelled, let update = self?.refreshSleepTimer() else { return }
-                nextUpdate = update
-            }
-        }
+        guard let minutes else { sleepTimer.setOff(); return }
+        if minutes <= 0 { pauseForSleep() }
+        else { sleepTimer.setPresetMinutes(minutes) }
     }
 
     func stopAtEpisodeEnd() {
         guard !stopped else { return }
         adoptQueuedEpisodeIfNeeded()
         if finished { pauseForSleep(); return }
-        clearSleepTimer(stopAtEpisodeEnd: true)
+        sleepTimer.setEndOfEpisode()
         finishPendingItemEnd()
     }
 
-    private func clearSleepTimer(stopAtEpisodeEnd: Bool = false) {
-        sleepTimerTask?.cancel(); sleepTimerTask = nil
-        sleepDeadline = nil; stopsAtEpisodeEnd = stopAtEpisodeEnd
-        updateEndAction(autoNext: app.autoNext)
-        let label = stopAtEpisodeEnd ? "本集结束后关闭" : "关闭"
-        if sleepTimerLabel != label { sleepTimerLabel = label }
-    }
-
-    private func refreshSleepTimer() -> ContinuousClock.Instant? {
-        guard let sleepDeadline else { return nil }
-        let timeLeft = sleepClock.now.duration(to: sleepDeadline)
-        guard timeLeft > .zero else { pauseForSleep(); return nil }
-        let remaining = timeLeft.components
-        let minutes = remaining.seconds / 60 + (remaining.seconds % 60 > 0 || remaining.attoseconds > 0 ? 1 : 0)
-        let label = "\(minutes) 分钟后关闭"
-        if sleepTimerLabel != label { sleepTimerLabel = label }
-        return sleepDeadline.advanced(by: .seconds(-max(0, minutes - 1) * 60))
-    }
-
     private func pauseIfSleepTimerExpired() -> Bool {
-        guard let sleepDeadline, sleepClock.now >= sleepDeadline else { return false }
-        pauseForSleep()
-        return true
+        let wasPaused = pausedBySleepTimer
+        sleepTimer.refresh()
+        return !wasPaused && pausedBySleepTimer
     }
 
     private func pauseForSleep() {
         adoptQueuedEpisodeIfNeeded()
         pausedBySleepTimer = true
-        clearSleepTimer()
+        sleepTimer.setOff(silent: true)
         resumeAfterInterruption = false; scrubbing = false
         cancelSeasonAdvance()
         cancelPreparation()
@@ -243,7 +223,7 @@ final class PlayerSession: ObservableObject {
         }
         transitionFrame = PlaybackLookahead.frame(destination)
         detachItem(keeping: queuedNext)
-        if target != index, stopsAtEpisodeEnd { clearSleepTimer() }
+        if target != index, sleepTimer.blocksAutoAdvance { sleepTimer.setOff(silent: true) }
         pausedByRequest = !autoPlay
         let checkedQuality = qualityToCheck
         qualityToCheck = nil
@@ -263,6 +243,7 @@ final class PlayerSession: ObservableObject {
         position = saved; duration = 0; previewPosition = saved
         preparing = true; stage = "正在准备播放"; progress = 0; error = nil
         rendered = false; endMessage = nil; holding = false; videoSize = .zero; scrubbing = false; finished = false
+        updateNowPlayingInfo()
         requestTask = Task { [weak self] in
             var attempt = 0
             while true {
@@ -308,6 +289,7 @@ final class PlayerSession: ObservableObject {
         // AVPlayer waits for enough data and then resumes by itself. Without this a slow range stalled playback and
         // left it paused until the user tapped.
         player.automaticallyWaitsToMinimizeStalling = true
+        player.audiovisualBackgroundPlaybackPolicy = app.backgroundPlayback ? .continuesIfPossible : .automatic
         playerObservations.append(player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, change in
             let status = change.newValue ?? player.timeControlStatus
             Task { @MainActor in
@@ -319,10 +301,12 @@ final class PlayerSession: ObservableObject {
                     if player.timeControlStatus != .paused || player.rate != 0 { player.pause() }
                     return
                 }
+                guard !self.finished, !self.preparing, player.currentItem === self.currentPlaybackItem else { return }
                 self.isPlaying = player.timeControlStatus == .playing
                 self.buffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
                 if !self.isPlaying { self.endHold() }
                 if !self.preparing, self.rendered { self.prepareUpcomingIfReady() }
+                self.updateNowPlayingInfo()
             }
         })
         playerObservations.append(player.observe(\.currentItem, options: [.new]) { [weak self] player, _ in
@@ -384,6 +368,7 @@ final class PlayerSession: ObservableObject {
                     self.positioning = false
                     if self.rendered { self.recordFirstFrame() }
                     guard !self.pausedByRequest, !self.pauseIfSleepTimerExpired(), !self.pausedBySleepTimer else { return }
+                    self.currentStream?.resume()
                     self.player?.playImmediately(atRate: self.playbackSpeed)
                 }
             }
@@ -421,6 +406,7 @@ final class PlayerSession: ObservableObject {
         if !rendered, player.timeControlStatus == .playing, now.isFinite, now > startPosition + 0.2 { firstFrame(ticket: playID) }
         if Date().timeIntervalSince(lastSave) > 5 { saveProgress() }
         if !didAdvance { prepareUpcomingIfReady() }
+        updateNowPlayingInfo()
     }
 
     /// A failed item reloads from where it was, quietly, a couple of times before the error is shown.
@@ -429,7 +415,7 @@ final class PlayerSession: ObservableObject {
         if recoveries < Self.maximumRecoveries {
             recoveries += 1
             let resumeAt = position
-            load(index: index, startAt: resumeAt, recovering: true)
+            load(index: index, startAt: resumeAt, recovering: true, autoPlay: !pausedByRequest)
             return
         }
         error = message; buffering = false; isPlaying = false; player?.pause()
@@ -506,6 +492,7 @@ final class PlayerSession: ObservableObject {
         pausedByRequest = true
         updateEndAction(autoNext: app.autoNext)
         endHold(); player?.pause(); currentStream?.pause(); lookahead.pause(); isPlaying = false; saveProgress(flush: true)
+        updateNowPlayingInfo()
     }
     /// A drag across the full width moves through the whole episode, or through this much of a longer one.
     nonisolated static let dragSeekSpan: Double = 180
@@ -556,6 +543,15 @@ final class PlayerSession: ObservableObject {
         load(index: index, startAt: finished ? 0 : position, autoPlay: keepsPlaying)
     }
 
+    func showNotice(_ text: String) {
+        noticeTask?.cancel()
+        notice = text
+        noticeTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2.6)) } catch { return }
+            self?.notice = nil
+        }
+    }
+
     private func showQualityNotice(_ text: String) {
         qualityNoticeTask?.cancel()
         qualityNotice = text
@@ -573,6 +569,7 @@ final class PlayerSession: ObservableObject {
         let rate = playbackSpeed
         player.defaultRate = rate
         if player.timeControlStatus != .paused, player.rate != rate { player.rate = rate }
+        updateNowPlayingInfo()
     }
     func setSeeking(_ editing: Bool) {
         guard !stopped, !pauseIfSleepTimerExpired(), !pausedBySleepTimer else { return }
@@ -587,8 +584,17 @@ final class PlayerSession: ObservableObject {
             position = previewPosition; saveProgress()
         }
     }
-    func next() { guard index + 1 < detail.episodes.count else { endMessage = "已到最后一集"; return }; go(to: index + 1) }
-    func previous() { guard index > 0 else { endMessage = "已经是第一集"; return }; go(to: index - 1) }
+    func next() {
+        adoptQueuedEpisodeIfNeeded()
+        guard index + 1 < detail.episodes.count else { endMessage = "已到最后一集"; return }
+        go(to: index + 1)
+    }
+
+    func previous() {
+        adoptQueuedEpisodeIfNeeded()
+        guard index > 0 else { endMessage = "已经是第一集"; return }
+        go(to: index - 1)
+    }
     func turnPage(to target: Int, from origin: UUID) {
         guard !stopped, !pauseIfSleepTimerExpired() else { return }
         adoptQueuedEpisodeIfNeeded()
@@ -610,12 +616,13 @@ final class PlayerSession: ObservableObject {
             return
         }
         guard target != index else { return }
-        if let onSlide { onSlide(target) } else { load(index: target) }
+        if !pictureInPicture, UIApplication.shared.applicationState == .active, let onSlide { onSlide(target) }
+        else { load(index: target) }
     }
     func retry() {
         guard !stopped, !pauseIfSleepTimerExpired() else { return }
         pausedBySleepTimer = false
-        recoveries = 0; load(index: index, startAt: position)
+        recoveries = 0; load(index: index, startAt: finished ? 0 : position)
     }
     func suspend() {
         guard !stopped, !pauseIfSleepTimerExpired(), !pausedBySleepTimer else { return }
@@ -634,8 +641,17 @@ final class PlayerSession: ObservableObject {
         guard preparing else { return }
         requestTask?.cancel(); requestTask = nil; playID = UUID(); preparing = false
     }
-    /// 下一集整集预加载 changed: what is already prepared stays, a new preparation follows the new setting.
-    func preferencesChanged() { prepareUpcomingIfReady() }
+    func setPictureInPicture(_ active: Bool) {
+        pictureInPicture = active
+        if active { prepareUpcomingIfReady() }
+    }
+
+    func preferencesChanged() {
+        player?.audiovisualBackgroundPlaybackPolicy = app.backgroundPlayback ? .continuesIfPossible : .automatic
+        updateEndAction(autoNext: app.autoNext)
+        finishPendingItemEnd()
+        prepareUpcomingIfReady()
+    }
 
     private func recordCompletion() {
         sessionPositions[episode.id] = 0
@@ -655,6 +671,7 @@ final class PlayerSession: ObservableObject {
         let next = stagedEpisodes[offset]
         let nextIndex = index + offset + 1
         pendingItemEnd = nil
+        queueEndFallback?.cancel(); queueEndFallback = nil
         for (distance, episode) in stagedEpisodes.prefix(offset + 1).enumerated() {
             lookahead.consumePrepared(episode, for: PlaybackTarget(detail, index: index + distance + 1, quality: quality))
         }
@@ -677,6 +694,8 @@ final class PlayerSession: ObservableObject {
         buffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
         index = nextIndex; playID = UUID()
         observeItem(item, ticket: playID)
+        watchQueuedStart(next, ticket: playID)
+        updateNowPlayingInfo()
         return true
     }
 
@@ -684,6 +703,38 @@ final class PlayerSession: ObservableObject {
         guard playID == ticket, !stopped, !finished, !adoptQueuedEpisodeIfNeeded() else { return }
         pendingItemEnd = ticket
         finishPendingItemEnd()
+        guard pendingItemEnd == ticket else { return }
+        queueEndFallback?.cancel()
+        queueEndFallback = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let self, self.pendingItemEnd == ticket, !self.adoptQueuedEpisodeIfNeeded() else { return }
+            if let player = self.player { self.setEndAction(.pause, on: player) }
+            self.finishPendingItemEnd()
+        }
+    }
+
+    private func watchQueuedStart(_ episode: OpenEpisode, ticket: UUID, retried: Bool = false) {
+        queueRecovery?.cancel()
+        queueRecovery = Task { [weak self, weak episode] in
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard let self, let episode, self.playID == ticket, self.currentEpisode === episode,
+                  !self.stopped, !self.finished, !self.pausedByRequest, !self.pausedBySleepTimer,
+                  !self.scrubbing, !self.positioning, self.error == nil,
+                  let player = self.player, player.currentItem === episode.item,
+                  player.currentTime().seconds < 0.2 else { return }
+            if retried {
+                self.pause()
+                self.buffering = false
+                self.error = "下一集未能开始播放，请重试。"
+                return
+            }
+            self.detachItem()
+            self.playID = UUID()
+            self.rendered = false
+            episode.renewItemForRevisit()
+            self.install(episode: episode, startAt: 0, ticket: self.playID)
+            self.watchQueuedStart(episode, ticket: self.playID, retried: true)
+        }
     }
 
     private func finishPendingItemEnd() {
@@ -695,16 +746,18 @@ final class PlayerSession: ObservableObject {
         guard !adoptQueuedEpisodeIfNeeded() else { return }
         trace("finish-without-advance autoNext=\(app.autoNext) stoppedByUser=\(pausedByRequest)")
         pendingItemEnd = nil
+        queueEndFallback?.cancel(); queueEndFallback = nil
         recordCompletion()
         endHold(); isPlaying = false; position = 0; finished = true
         updateEndAction(autoNext: app.autoNext)
-        if stopsAtEpisodeEnd { pauseForSleep(); return }
+        if sleepTimer.consumeEpisodeEnded() { pauseForSleep(); return }
         guard !pauseIfSleepTimerExpired(), !pausedBySleepTimer else { return }
         if index + 1 < detail.episodes.count { if app.autoNext && !pausedByRequest { load(index: index + 1, startAt: 0) } else { endMessage = "本集已播完，上滑观看下一集" } }
         else {
             endMessage = "已播完最后一集"
             seasonTask = Task { [weak self] in await self?.advanceSeason() }
         }
+        updateNowPlayingInfo()
     }
 
     /// After the last episode, continues with the next season when it is on line and autoplay is on.
@@ -721,7 +774,7 @@ final class PlayerSession: ObservableObject {
             seasonOpening = app.openPlayback(next.drama, canPresent: { [weak self] in
                 guard let self else { return false }
                 return self.canAdvanceSeason() && self.app.autoNext
-            }, sleepDeadline: { [weak self] in self?.sleepDeadline }, present: onSeasonPlayback)
+            }, sleepDeadline: { [weak self] in self?.sleepTimer.handoffDeadline }, present: onSeasonPlayback)
         } else {
             endMessage = "已播完最后一集，\(next.season)可在详情页观看"
         }
@@ -743,7 +796,11 @@ final class PlayerSession: ObservableObject {
         guard !adoptQueuedEpisodeIfNeeded() else { return }
         guard rendered, !stopped, !pausedBySleepTimer, !scrubbing, let player else { lookahead.pause(); return }
         let targets = detail.episodes.indices.dropFirst(index + 1).prefix(2).map { PlaybackTarget(detail, index: $0, quality: quality) }
-        let depth = PlaybackLookahead.depth(player: player, speed: player.rate)
+        let measuredDepth = PlaybackLookahead.depth(player: player, speed: player.rate)
+        let headless = pictureInPicture || app.backgroundPlayback
+        let remaining = duration - position
+        let needsNext = headless && app.autoNext && duration > 0 && remaining <= 15 * Double(playbackSpeed)
+        let depth = needsNext ? max(1, measuredDepth) : measuredDepth
         lookahead.update(targets, depth: depth, wholeFirst: app.preloadNext)
         guard let queue = player as? AVQueuePlayer, let current = currentPlaybackItem,
               !finished, error == nil, !pausedByRequest, player.timeControlStatus == .playing else { return }
@@ -786,8 +843,7 @@ final class PlayerSession: ObservableObject {
         guard let player else { return }
         let next = stagedEpisodes.first?.item
         let shouldAdvance = autoNext && next != nil && next?.status != .failed
-            && !stopsAtEpisodeEnd && !pausedBySleepTimer && !pausedByRequest
-            && (sleepDeadline.map { sleepClock.now < $0 } ?? true)
+            && !sleepTimer.blocksAutoAdvance && !pausedBySleepTimer && !pausedByRequest
             && !stopped && !finished && error == nil
         setEndAction(shouldAdvance ? .advance : .pause, on: player)
     }
@@ -815,6 +871,8 @@ final class PlayerSession: ObservableObject {
     /// Lets go of the current item's observers and keeps the player and its last picture until the next item arrives.
     private func detachItem(keeping next: AVPlayerItem? = nil) {
         pendingItemEnd = nil
+        queueEndFallback?.cancel(); queueEndFallback = nil
+        queueRecovery?.cancel(); queueRecovery = nil
         if let player { setEndAction(.pause, on: player) }
         endHold(); player?.pause()
         clearStagedEpisodes(keeping: next)
@@ -846,7 +904,10 @@ final class PlayerSession: ObservableObject {
         saveProgress(flush: true); stopped = true; onSlide = nil; onSeasonPlayback = nil
         autoNextObservation = nil
         qualityNoticeTask?.cancel(); qualityNoticeTask = nil; qualityNotice = nil
-        clearSleepTimer()
+        noticeTask?.cancel(); noticeTask = nil; notice = nil
+        sleepTimer.stop()
+        let releasesAudioSession = Self.nowPlayingOwner === self
+        teardownRemoteCommands()
         cancelSeasonAdvance()
         resumeAfterInterruption = false; preparing = false; scrubbing = false; pausedBySleepTimer = false
         handoff?.live?.player.pause(); handoff = nil
@@ -856,6 +917,115 @@ final class PlayerSession: ObservableObject {
         releasePlayer()
         sessionNotifications.forEach { NotificationCenter.default.removeObserver($0) }; sessionNotifications.removeAll()
         retiringEpisode = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if releasesAudioSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    private func setupRemoteCommands() {
+        #if os(iOS)
+        guard remoteCommandTokens.isEmpty else { return }
+        Self.nowPlayingOwner?.teardownRemoteCommands()
+        Self.nowPlayingOwner = self
+        let center = MPRemoteCommandCenter.shared()
+        let playToken = center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, Self.nowPlayingOwner === self, !self.isPlaying, !self.buffering,
+                      (self.player?.rate ?? 0) == 0 else { return }
+                self.toggle()
+            }
+            return .success
+        }
+        let pauseToken = center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, Self.nowPlayingOwner === self else { return }
+                self.pause()
+                self.didPausePlayback.send()
+            }
+            return .success
+        }
+        let toggleToken = center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, Self.nowPlayingOwner === self else { return }
+                self.toggle()
+            }
+            return .success
+        }
+        let nextToken = center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, Self.nowPlayingOwner === self else { return }
+                self.next()
+            }
+            return .success
+        }
+        let prevToken = center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, Self.nowPlayingOwner === self else { return }
+                self.previous()
+            }
+            return .success
+        }
+        let seekToken = center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
+            let target = posEvent.positionTime
+            Task { @MainActor in
+                guard let self, Self.nowPlayingOwner === self, target.isFinite else { return }
+                self.adoptQueuedEpisodeIfNeeded()
+                guard self.duration > 0 else { return }
+                self.previewPosition = min(max(0, target), self.duration)
+                self.setSeeking(false)
+                self.updateNowPlayingInfo()
+            }
+            return .success
+        }
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = detail.episodes.count > 1
+        center.previousTrackCommand.isEnabled = detail.episodes.count > 1
+        center.changePlaybackPositionCommand.isEnabled = true
+        remoteCommandTokens = [
+            (center.playCommand, playToken),
+            (center.pauseCommand, pauseToken),
+            (center.togglePlayPauseCommand, toggleToken),
+            (center.nextTrackCommand, nextToken),
+            (center.previousTrackCommand, prevToken),
+            (center.changePlaybackPositionCommand, seekToken),
+        ]
+        updateNowPlayingInfo()
+        #endif
+    }
+
+    private func teardownRemoteCommands() {
+        #if os(iOS)
+        for (command, token) in remoteCommandTokens {
+            command.removeTarget(token)
+        }
+        remoteCommandTokens.removeAll()
+        if Self.nowPlayingOwner === self {
+            Self.nowPlayingOwner = nil
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        }
+        #endif
+    }
+
+    private func updateNowPlayingInfo() {
+        #if os(iOS)
+        guard !stopped, Self.nowPlayingOwner === self else { return }
+        let center = MPRemoteCommandCenter.shared()
+        center.nextTrackCommand.isEnabled = index + 1 < detail.episodes.count
+        center.previousTrackCommand.isEnabled = index > 0
+        center.changePlaybackPositionCommand.isEnabled = duration > 0 && !pausedBySleepTimer
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: detail.drama.title,
+            MPMediaItemPropertyArtist: "第 \(episode.index) 集 / 共 \(detail.episodes.count) 集",
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: max(0, position),
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackSpeed) : 0.0,
+        ]
+        if duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        #endif
     }
 }

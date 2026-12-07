@@ -77,6 +77,7 @@ struct PlaybackSessionBehaviorProbe {
         let small = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1]))
         let large = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
         try await lateEndAndSuspend(media: small)
+        try await queueFallbackAndSleepTimer(media: small)
         try await speedAndCompletion(media: small)
         try await qualitySwitch(media: small)
         try await boundedPreload(media: large)
@@ -149,6 +150,37 @@ struct PlaybackSessionBehaviorProbe {
                     "finishing an episode must record it completed at position 0")
         session.stop()
         print("PASS: completion recorded as completed at position 0")
+    }
+
+    static func queueFallbackAndSleepTimer(media: Data) async throws {
+        let app = AppModel()
+        app.quality = .p720; app.speed = 1; app.autoNext = true; app.preloadNext = false
+        let fixture = Fixture(media: media, episodeCount: 3)
+        defer { fixture.tearDown(app: app) }
+        let session = fixture.session(index: 0, app: app)
+        defer { session.stop() }
+        session.start()
+        session.setPictureInPicture(true)
+        try await eventually("headless playback did not start") { session.rendered && session.isPlaying }
+        guard let queue = session.player as? AVQueuePlayer, let first = queue.currentItem else {
+            throw Failure(description: "no headless playback queue")
+        }
+        try await eventually("headless playback did not stage the next episode") {
+            queue.items().count > 1 && queue.actionAtItemEnd == .advance
+        }
+        let second = queue.items()[1]
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: first)
+        try await eventually("end notification without a native advance did not reuse the staged item") {
+            session.index == 1 && queue.currentItem === second && session.rendered && session.isPlaying
+        }
+        try await eventually("successor was not staged") { queue.items().count > 1 && queue.actionAtItemEnd == .advance }
+        session.stopAtEpisodeEnd()
+        try require(queue.actionAtItemEnd == .pause, "sleep timer left native advancement armed")
+        try await seekNearEnd(queue)
+        try await eventually("end-of-episode timer did not pause") { session.pausedBySleepTimer }
+        try require(session.index == 1 && queue.rate == 0 && !session.sleepTimer.isActive,
+                    "end-of-episode timer advanced or remained active after firing")
+        print("PASS: headless playback reused the staged item after a missing native advance and obeyed the sleep timer")
     }
 
     static func qualitySwitch(media: Data) async throws {

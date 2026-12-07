@@ -9,6 +9,8 @@ struct AccountStats: Sendable {
 }
 
 enum AccountRules {
+    private static let whitespaceAndControls = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+
     static func detailMetadata(_ raw: [String: Any], requested: Set<String>) -> [String: Drama] {
         var result: [String: Drama] = [:]
         for value in ProtocolJSON.array(raw["data"]) {
@@ -33,26 +35,53 @@ enum AccountRules {
 
     static func completeListMetadata(_ items: [Drama], previous: [Drama],
                                      load: ([String]) async throws -> [String: Any]) async throws -> [Drama] {
+        try await enrichDramas(items, previous: previous, load: load)
+    }
+
+    static func enrichDramas(_ items: [Drama], previous: [Drama], batchSize: Int = 20,
+                             load: ([String]) async throws -> [String: Any]) async throws -> [Drama] {
         try Task.checkCancellation()
         var seen = Set<String>()
         let ids = items.map(\.id).filter { ProtocolJSON.identifier($0) != nil && seen.insert($0).inserted }
+        var details: [String: Drama] = [:]
+        let step = min(20, max(1, batchSize))
+
+        func applyBatch(_ batch: ArraySlice<String>, depth: Int) async throws {
+            try Task.checkCancellation()
+            let raw = try await load(Array(batch))
+            try Task.checkCancellation()
+            let matched = detailMetadata(raw, requested: Set(batch))
+            details.merge(matched) { current, update in current.replacingMetadata(with: update) }
+            if matched.isEmpty, batch.count > 1, depth < 2 {
+                let middle = batch.startIndex + batch.count / 2
+                try await applyBatch(batch[..<middle], depth: depth + 1)
+                try await applyBatch(batch[middle...], depth: depth + 1)
+            }
+        }
+
+        for start in stride(from: 0, to: ids.count, by: step) {
+            try await applyBatch(ids[start..<min(start + step, ids.count)], depth: 0)
+        }
+        return cachedListMetadata(items, previous: previous).map { $0.replacingMetadata(with: details[$0.id]) }
+    }
+
+    static func cachedListMetadata(_ items: [Drama], previous: [Drama]) -> [Drama] {
+        let ids = Set(items.map(\.id))
         var known: [String: Drama] = [:]
-        for drama in previous where seen.contains(drama.id) {
+        for drama in previous where ids.contains(drama.id) {
             let metadata = normalizedMetadata(drama)
             known[drama.id] = metadata.replacingMetadata(with: known[drama.id])
         }
-        var details: [String: Drama] = [:]
-        for start in stride(from: 0, to: ids.count, by: 50) {
-            let batch = Array(ids[start..<min(start + 50, ids.count)])
-            let raw = try await load(batch)
-            try Task.checkCancellation()
-            details.merge(detailMetadata(raw, requested: Set(batch))) { current, _ in current }
-        }
         return items.map { item in
-            item.replacingMetadata(with: known[item.id])
-                .replacingMetadata(with: normalizedMetadata(item))
-                .replacingMetadata(with: details[item.id])
+            let current = normalizedMetadata(item)
+            let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let fallback = Drama(id: item.id, title: title, coverURL: "", summary: "", episodeCount: 0)
+            return fallback.replacingMetadata(with: known[item.id]).replacingMetadata(with: current)
         }
+    }
+
+    static func needsMetadata(_ drama: Drama) -> Bool {
+        metadataTitle(drama.id, drama.title).isEmpty || posterURL(drama.coverURL).isEmpty
     }
 
     private static func metadataTitle(_ id: String, _ values: Any?...) -> String {
@@ -124,6 +153,11 @@ enum AccountRules {
             : "红果拒绝了本次预约（错误码 \(code)），未写入账号"
     }
 
+    static func favoriteRefusal(code: Int) -> String {
+        code == 101144 ? "红果风控拒绝了本次收藏操作（错误码 101144），未写入账号；可稍后重试或在官方 App 操作"
+            : "红果拒绝了本次收藏操作（错误码 \(code)），未写入账号"
+    }
+
     /// Protocol reference: charlie901208/HGTV AccountParser.likes.
     static func likes(_ raw: [String: Any]) -> [Drama] {
         var seen = Set<String>(), rows = [(drama: Drama, at: Int64)]()
@@ -174,7 +208,7 @@ enum AccountRules {
         // A boolean/number must never become an authenticated identity through string conversion.
         guard let value = raw as? String, !value.isEmpty, value.count <= 1024,
               !["0","null","undefined","none"].contains(value.lowercased()),
-              !value.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }) else { return nil }
+              !value.unicodeScalars.contains(where: whitespaceAndControls.contains) else { return nil }
         return value
     }
     static func websiteAuthenticated(_ reply: [String:Any]) -> Bool {
@@ -217,12 +251,7 @@ enum AccountRules {
         return nil
     }
     static func safeImageURL(_ raw: Any?) -> String? {
-        guard var value = raw as? String, value.count <= 2048,
-              !value.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.union(.controlCharacters).contains($0) }) else { return nil }
-        if value.hasPrefix("//") { value = "https:" + value }
-        else if value.lowercased().hasPrefix("http://") { value = "https://" + value.dropFirst(7) }
-        guard let url = URL(string: value), url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty, url.user == nil else { return nil }
-        return url.absoluteString
+        ProtocolJSON.safeImageURL(raw)
     }
     static func domainMatches(cookieDomain: String, targetHost: String) -> Bool {
         let domain = cookieDomain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()

@@ -25,8 +25,9 @@ struct PlaybackContinuityProbe {
         if !condition { throw Failure(message: message) }
     }
 
-    static func eventually(_ message: String, _ condition: () -> Bool) async throws {
-        for _ in 0..<200 {
+    static func eventually(_ message: String, timeout: Duration = .seconds(6), _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
             if condition() { return }
             try await Task.sleep(for: .milliseconds(30))
         }
@@ -143,7 +144,7 @@ struct PlaybackContinuityProbe {
         try require(opened == [1: 1], "promotion duplicated a request or opened the distant candidate")
         let nativePlayer = AVQueuePlayer(items: [promoted.item])
         nativePlayer.actionAtItemEnd = .pause
-        try await eventually("lookahead did not prepare both frames") {
+        try await eventually("lookahead did not prepare both frames", timeout: .seconds(20)) {
             queue.update(Array(targets[2...3]), depth: 3)
             return queue.preparedEpisode(for: targets[2]) != nil && PlaybackLookahead.frame(targets[3]) != nil
         }

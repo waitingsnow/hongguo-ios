@@ -77,15 +77,7 @@ struct DetailView: View {
                         ScrollView { information.padding(16) }.frame(width: geometry.size.width * 0.47)
                         Divider()
                     }
-                    // Keep the same scroll view and episode IDs while the metadata moves to its own column.
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 24) {
-                            if !wide { information }
-                            episodePicker
-                        }.padding(wide ? 16 : 20)
-                    }
-                    .scrollPosition(id: $visibleEpisodeID, anchor: .top)
-                    .frame(maxWidth: .infinity)
+                    episodeScroll(wide: wide).frame(maxWidth: .infinity)
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) { playButton }
                 .accessibilityHidden(showReviews)
@@ -132,6 +124,21 @@ struct DetailView: View {
             .fullScreenCover(isPresented: $showPosterPreview) {
                 PosterOriginalPreview(drama: detail?.drama ?? drama)
             }
+    }
+
+    @ViewBuilder private func episodeScroll(wide: Bool) -> some View {
+        // Keep the same scroll view and episode IDs while the metadata moves to its own column.
+        let scroll = ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                if !wide { information }
+                episodePicker
+            }.padding(wide ? 16 : 20)
+        }
+        if #available(iOS 17, *) {
+            scroll.scrollPosition(id: $visibleEpisodeID, anchor: .top)
+        } else {
+            scroll
+        }
     }
 
     @ViewBuilder private var playButton: some View {
@@ -238,7 +245,21 @@ struct DetailView: View {
                 .allowsHitTesting(false)
             }
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            favoritePair
+            favoriteButton
+            if let message = account.message, !message.isEmpty {
+                HStack(spacing: 8) {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(model.appearance.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("知道了") { account.clearMessage() }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(model.appearance.accent)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
             let summary = current.summary
             if !summary.isEmpty {
                 VStack(alignment: .leading, spacing: 12) { SectionHeading(title: "故事简介"); Text(summary).font(.subheadline).foregroundStyle(model.appearance.muted).lineSpacing(5).lineLimit(showFullSummary ? nil : 4); if summary.count > 90 { Button(showFullSummary ? "收起" : "展开全部") { showFullSummary.toggle() }.font(.caption.weight(.semibold)).foregroundStyle(model.appearance.accent) } }
@@ -246,7 +267,6 @@ struct DetailView: View {
             }
             if let cast = detail?.cast, !cast.isEmpty { castSection(cast) }
             if loading { ProgressView("正在获取完整选集…").frame(maxWidth: .infinity).padding(30) }
-            if let message = account.message { Text(message).font(.caption).foregroundStyle(model.appearance.muted) }
             if let error { FailureView(message: error) { Task { await load(forceRefresh: true) } } }
             if !related.isEmpty { relatedSection }
         }
@@ -276,7 +296,7 @@ struct DetailView: View {
                     Text(label).font(.caption).foregroundStyle(model.appearance.accent)
                 }
                 if detail.episodes.isEmpty { EmptyStateView(symbol: "film", title: "暂无可播放剧集", message: "可以稍后重试获取选集。") }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 47), spacing: 10)], spacing: 10) {
+                let grid = LazyVGrid(columns: [GridItem(.adaptive(minimum: 47), spacing: 10)], spacing: 10) {
                     ForEach(displayed, id: \.element.id) { index, episode in
                         Button { selected = index; play(detail, index: index) } label: {
                             Text("\(episode.index)").font(.subheadline.weight(selected == index ? .bold : .regular)).frame(maxWidth: .infinity).frame(height: 46)
@@ -284,7 +304,12 @@ struct DetailView: View {
                                 .background(selected == index ? model.appearance.accent : model.appearance.surface, in: RoundedRectangle(cornerRadius: 11))
                         }.buttonStyle(.plain).id(episode.id).accessibilityLabel("播放第 \(episode.index) 集")
                     }
-                }.scrollTargetLayout()
+                }
+                if #available(iOS 17, *) {
+                    grid.scrollTargetLayout()
+                } else {
+                    grid
+                }
             }
         }
     }
@@ -293,39 +318,41 @@ struct DetailView: View {
         model.play(detail, index: index, resume: resume) { playbackRequest = $0 }
     }
 
-    /// The two favorites side by side, so where each one is kept is visible: this device or the Hongguo account.
-    private var favoritePair: some View {
-        HStack(spacing: 10) {
-            Button { library.toggleFavorite(detail?.drama ?? drama) } label: {
-                favoriteChip(symbol: AppSymbol.favorite(library.isFavorite(drama)), title: library.isFavorite(drama) ? "本机已收藏" : "本机收藏", caption: "仅存这台设备", selected: library.isFavorite(drama))
-            }.buttonStyle(.plain)
-            if account.authenticated {
-                Button { Task { if account.pendingFavorites.contains(drama.id) { await account.refresh() } else { await account.toggleFavorite(detail?.drama ?? drama) } } } label: {
-                    favoriteChip(symbol: account.isFavorite(drama) ? "checkmark.icloud" : "icloud", title: account.pendingFavorites.contains(drama.id) ? "核对账号收藏" : account.isFavorite(drama) ? "账号已收藏" : "账号收藏",
-                                 caption: "同步红果账号", selected: account.isFavorite(drama))
-                }.buttonStyle(.plain).disabled(account.busy)
-            } else if transitionPreview {
-                favoriteChip(symbol: "icloud", title: "账号收藏", caption: "登录后同步", selected: false)
-            } else {
-                NavigationLink { AccountView() } label: { favoriteChip(symbol: "icloud", title: "账号收藏", caption: "登录后同步", selected: false) }.buttonStyle(.plain)
+    /// Single unified favorite button; routes to cloud when signed in and clears both local and cloud on removal.
+    private var favoriteButton: some View {
+        let target = detail?.drama ?? drama
+        let favorite = model.isFavorite(target)
+        let busy = model.isFavoriteBusy(target)
+        let pending = model.isFavoritePending(target)
+        let title = pending ? "核对收藏状态" : (favorite ? "已收藏" : "收藏")
+        return Button {
+            model.toggleFavorite(target)
+        } label: {
+            HStack(spacing: 8) {
+                if busy {
+                    ProgressView()
+                        .tint(favorite ? model.appearance.accent : model.appearance.ink)
+                } else {
+                    Image(systemName: AppSymbol.favorite(favorite))
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(favorite ? model.appearance.accent : model.appearance.ink)
+                }
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(favorite ? model.appearance.accent : model.appearance.ink)
             }
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .background(favorite ? model.appearance.soft : model.appearance.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(favorite ? model.appearance.accent.opacity(0.45) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
-    }
-
-    private func favoriteChip(symbol: String, title: String, caption: String, selected: Bool) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: symbol).font(.body).foregroundStyle(selected ? model.appearance.accent : model.appearance.muted).frame(width: 24)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(selected ? model.appearance.accent : model.appearance.ink).lineLimit(1).minimumScaleFactor(0.85)
-                Text(caption).font(.caption2).foregroundStyle(model.appearance.muted).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 10).frame(maxWidth: .infinity, minHeight: 56)
-        .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(model.appearance.accent, lineWidth: selected ? 1 : 0))
-        .contentShape(RoundedRectangle(cornerRadius: 12))
-        .accessibilityElement(children: .ignore).accessibilityLabel(title).accessibilityHint(caption).accessibilityAddTraits(.isButton)
+        .buttonStyle(.plain)
+        .disabled(busy)
+        .accessibilityLabel(pending ? "核对收藏状态" : (favorite ? "取消收藏" : "收藏"))
+        .accessibilityIdentifier("detail.favorite")
     }
 
     /// Other seasons and same-IP works. An on-line work opens; an upcoming one can be reserved.
@@ -553,13 +580,7 @@ private struct PosterOriginalPreview: View {
                 .onTapGesture { dismiss() }
             AsyncImage(url: URL(string: drama.coverURL)) { phase in
                 if let image = phase.image {
-                    image.resizable().scaledToFit()
-                        .scaleEffect(scale)
-                        .gesture(
-                            MagnifyGesture()
-                                .onChanged { value in scale = min(max(lastScale * value.magnification, 1), 3.5) }
-                                .onEnded { _ in lastScale = scale }
-                        )
+                    zoomablePoster(image)
                         .onTapGesture(count: 2) {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                                 scale = scale > 1.1 ? 1 : 2.2
@@ -587,5 +608,26 @@ private struct PosterOriginalPreview: View {
             .accessibilityIdentifier("detail.posterClose")
         }
         .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder private func zoomablePoster(_ image: Image) -> some View {
+        let poster = image.resizable().scaledToFit().scaleEffect(scale)
+        if #available(iOS 17, *) {
+            poster.gesture(
+                MagnifyGesture()
+                    .onChanged { updateScale($0.magnification) }
+                    .onEnded { _ in lastScale = scale }
+            )
+        } else {
+            poster.gesture(
+                MagnificationGesture()
+                    .onChanged { updateScale($0) }
+                    .onEnded { _ in lastScale = scale }
+            )
+        }
+    }
+
+    private func updateScale(_ magnification: CGFloat) {
+        scale = min(max(lastScale * magnification, 1), 3.5)
     }
 }

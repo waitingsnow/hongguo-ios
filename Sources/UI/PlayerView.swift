@@ -4,17 +4,24 @@ import UIKit
 
 struct PlayerScreen: View {
     private enum BackgroundPlayback {
-        case foreground, waiting, suspended
+        case foreground, waiting, audio, suspended
     }
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilitySwitchControlEnabled) private var switchControl
     @EnvironmentObject private var library: LibraryStore
+    @ObservedObject private var app: AppModel
+    @ObservedObject private var account = AccountService.shared
     @StateObject private var session: PlayerSession
     @StateObject private var surface = PlayerSurface()
+    @StateObject private var volumeController = SystemVolumeController()
     @State private var episodesVisible = false
     @State private var moreVisible = false
+    @State private var moreSubview: PlayerMoreSubview = .main
+    @State private var togglePiPAfterMoreDismisses = false
     @State private var commentsVisible = false
     @AppStorage(PortraitVideoPosition.key) private var portraitVideoPosition: PortraitVideoPosition = .center
     @AppStorage("playback.gestureHintDisplays") private var hintDisplays = 0
@@ -56,6 +63,12 @@ struct PlayerScreen: View {
     @State private var cleanScreen = false
     @State private var explicitCleanScreen = false
     @State private var landscape = false
+    @State private var portraitImmersive: Bool
+    @State private var gestureHudKind: LandscapeGestureKind?
+    @State private var gestureHudLevel: Double = 0
+    @State private var verticalGestureActive = false
+    @State private var verticalGestureStart: Double = 0
+    @State private var gestureHudHideTask: Task<Void, Never>?
     /// Where the progress was when a hold-then-drag began; set while that drag moves the progress.
     @State private var seekDragStart: Double?
     /// Set when the episode changed under a hold-then-drag; the rest of that gesture moves nothing.
@@ -68,7 +81,8 @@ struct PlayerScreen: View {
     /// Holding for 2× hides the same elements, for as long as the hold lasts.
     private var chromeHidden: Bool { !inlineForeground || cleanScreen || session.holding || locked }
     private var awaitsBackgroundSuspension: Bool {
-        scenePhase == .background && !detailVisible && !surface.pipInProgress && backgroundPlayback != .suspended
+        scenePhase == .background && !app.backgroundPlayback && !detailVisible
+            && !surface.pipInProgress && backgroundPlayback != .suspended
     }
     private var sheetVisible: Bool { episodesVisible || moreVisible || detailVisible || commentsVisible }
     private var canSwipeDetail: Bool {
@@ -91,6 +105,8 @@ struct PlayerScreen: View {
     init(request: PlaybackRequest, model: AppModel, replacePlayback: @escaping (PlaybackRequest) -> Void) {
         self.request = request
         self.replacePlayback = replacePlayback
+        self.app = model
+        _portraitImmersive = State(initialValue: model.portraitHideStatusBar)
         _session = StateObject(wrappedValue: PlayerSession(request: request, app: model))
     }
 
@@ -105,6 +121,8 @@ struct PlayerScreen: View {
                                 height: geometry.size.height + insets.top + insets.bottom)
             let layout = PlaybackPictureLayout(canvas: canvas, insets: insets, position: portraitVideoPosition, context: .player)
             ZStack {
+                SystemVolumeBridgeView(controller: volumeController)
+                    .frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
                 pictureGestures
                 playerChrome(size: geometry.size, layout: layout)
                     .offset(y: dragOffset)
@@ -133,19 +151,27 @@ struct PlayerScreen: View {
                 }.background(.black).ignoresSafeArea().allowsHitTesting(false)
             }
         }
-        .environment(\.colorScheme, .dark).statusBarHidden(landscape).persistentSystemOverlays(landscape && inlineForeground && chromeHidden ? .hidden : .automatic)
+        .environment(\.colorScheme, .dark)
+        .statusBarHidden(landscape || portraitImmersive)
+        .persistentSystemOverlays(landscape && inlineForeground && chromeHidden ? .hidden : .automatic)
     }
 
     private var pictureGestures: some View {
         VideoGestureView(enabled: inlineForeground && !sliding && !sheetVisible && (!session.scrubbing || seekDragStart != nil), locked: locked,
+                         landscape: landscape, canSeek: session.rendered && session.duration > 0 && session.error == nil,
+                         gestureSettings: app.playerGestures,
                          tap: videoTapped, doubleTap: videoDoubleTapped, holdBegan: speedHoldBegan, holdEnded: session.endHold,
                          lockSpeed: { if session.holding && !sliding && !sheetVisible { session.lockSpeed() } },
                          dragBegan: dragBegan, dragChanged: dragChanged, dragEnded: dragEnded, dragCancelled: dragCancelled,
                          allowsRightSwipe: landscape,
                          detailDragBegan: detailDragBegan, detailDragChanged: detailDragChanged, detailDragEnded: detailDragEnded,
                          detailDragCancelled: cancelDetailSwipe, exitFullScreen: videoSwipedRight,
+                         seekBegan: { seekDragAbandoned = false; seekDragChanged(0) },
                          seekChanged: seekDragChanged, seekEnded: seekDragEnded, seekCancelled: seekDragCancelled,
-                         pinched: { enabled in if !landscape && detailSwipe == nil { setCleanScreen(enabled) } })
+                         landscapeEpisodeEnded: landscapeEpisodeEnded, landscapeVerticalBegan: landscapeVerticalBegan,
+                         landscapeVerticalChanged: landscapeVerticalChanged, landscapeVerticalEnded: landscapeVerticalEnded,
+                         landscapeVerticalCancelled: landscapeVerticalCancelled,
+                         pinched: { enabled in if !landscape && detailSwipe == nil { setPortraitImmersive(enabled) } })
             .overlay {
                 if inlineForeground && session.holding && !sheetVisible && !sliding, let speedLockZone {
                     SpeedLockTarget(zone: speedLockZone, speed: session.holdSpeed)
@@ -186,6 +212,10 @@ struct PlayerScreen: View {
                 SeekDragBadge(target: session.previewPosition, duration: session.duration, delta: session.previewPosition - start)
                     .offset(x: pictureOffsetX, y: pictureOffsetY)
                     .allowsHitTesting(false).transition(.opacity).zIndex(1.7)
+            }
+            if inlineForeground, landscape, let kind = gestureHudKind {
+                PlayerGestureHud(kind: kind, level: gestureHudLevel)
+                    .allowsHitTesting(false).transition(.opacity).zIndex(4)
             }
             if fullScreenOffered, let safePicture {
                 Button(action: enterFullScreen) {
@@ -251,16 +281,17 @@ struct PlayerScreen: View {
             }
         }
         .overlay(alignment: .top) {
-            if inlineForeground, !session.holding, let notice = session.qualityNotice {
+            if inlineForeground, !session.holding, let notice = session.qualityNotice ?? session.notice {
                 Text(notice).font(.caption.weight(.semibold)).foregroundStyle(.white)
                     .padding(.horizontal, 14).padding(.vertical, 8)
                     .background(.black.opacity(0.68), in: Capsule())
                     .padding(.top, picture == nil ? 58 : 4)
                     .allowsHitTesting(false).transition(.opacity)
-                    .accessibilityIdentifier("player.qualityNotice")
+                    .accessibilityIdentifier(session.qualityNotice == nil ? "player.notice" : "player.qualityNotice")
             }
         }
         .animation(.easeOut(duration: 0.18), value: session.qualityNotice)
+        .animation(.easeOut(duration: 0.18), value: session.notice)
         .episodeDiscussion(DiscussionEpisode(seriesID: session.detail.drama.id, episodeID: session.episode.id, number: session.episode.index, detailFavoriteCount: session.detail.favoriteCount),
                            player: session.player, foreground: inlineForeground,
                            hideDanmaku: explicitCleanScreen,
@@ -278,12 +309,12 @@ struct PlayerScreen: View {
                     else if session.error != nil { session.retry() }
                 }
             }
-            .sheet(isPresented: $moreVisible) {
-                PlayerMorePanel(session: session) {
-                    moreVisible = false
-                    setCleanScreen(true)
-                }
-            }
+            .sheet(isPresented: $moreVisible, onDismiss: {
+                guard togglePiPAfterMoreDismisses else { return }
+                togglePiPAfterMoreDismisses = false
+                if surface.pipActive { surface.stopPictureInPicture() }
+                else if !session.pausedBySleepTimer { surface.startPictureInPicture() }
+            }) { moreSheet }
             .overlay { detailSwipeOverlay }
             .background(InteractiveBackSwipe(enabled: inlineForeground && !landscape && !locked && !sheetVisible
                                              && !dragging && !sliding && !session.scrubbing && !session.holding && detailSwipe == nil))
@@ -297,13 +328,15 @@ struct PlayerScreen: View {
                 guard !started else { return }
                 started = true
                 surface.bind(session)
-                surface.onPiPEnd = { suspendBackgroundPlayback() }
+                surface.onPiPEnd = { updateBackgroundPlayback() }
                 session.onSeasonPlayback = replacePlayback
                 session.onSlide = { target in slide(to: target) }; session.start()
             }
             .onDisappear {
                 resetDetailSwipe()
                 resetEpisodePaging()
+                clearLandscapeGestureHud()
+                volumeController.cleanup()
                 session.app.hidePlayback(request.id)
                 if !detailVisible { unlock(); session.stop(); surface.unbind() }
             }
@@ -313,25 +346,35 @@ struct PlayerScreen: View {
                     session.endHold()
                     seekDragCancelled()
                     seekDragAbandoned = true
+                    clearLandscapeGestureHud()
                 }
             }
             // Only a real move to the background pauses: an episode that is playing then goes on in the small window
             // (the system starts it as the app leaves), and anything else stops as before.
             .onChange(of: scenePhase) { _, phase in
                 if phase != .active { finishDetailHandoff() }
-                if phase == .background && backgroundPlayback == .foreground { backgroundPlayback = .waiting }
-                if phase == .active { restoreFromBackground() }
+                updateBackgroundPlayback()
             }
             .onChange(of: surface.pipPhase) { _, phase in
                 if phase == .active && session.pausedBySleepTimer { surface.stopPictureInPicture() }
-                else { restoreFromBackground() }
+                else { updateBackgroundPlayback() }
+            }
+            .onChange(of: app.backgroundPlayback) { _, _ in
+                session.preferencesChanged()
+                updateBackgroundPlayback()
+            }
+            .onChange(of: app.preloadNext) { _, _ in session.preferencesChanged() }
+            .onChange(of: account.message) { _, text in
+                guard inlineForeground, let text, !text.isEmpty else { return }
+                session.showNotice(text)
+                account.clearMessage()
             }
             .onChange(of: session.pausedBySleepTimer) { _, paused in
                 if paused {
                     resumeAfterDetail = false
                     resetDetailSwipe()
                     resetEpisodePaging()
-                    if surface.pipActive { surface.stopPictureInPicture() }
+                    if surface.pipInProgress { surface.stopPictureInPicture() }
                 }
             }
             .task(id: awaitsBackgroundSuspension) {
@@ -346,6 +389,7 @@ struct PlayerScreen: View {
                 if let motion = pageMotion, motion.origin != session.playID { resetEpisodePaging() }
                 seekDragCancelled()
                 seekDragAbandoned = true
+                clearLandscapeGestureHud()
             }
             .onChange(of: surface.displayedPlayID) { _, ticket in
                 if ticket == pagingPosterTicket { pagingPosterTicket = nil }
@@ -369,6 +413,7 @@ struct PlayerScreen: View {
                 if shown {
                     resetEpisodePaging()
                     session.endHold()
+                    clearLandscapeGestureHud()
                 }
             }
             .onReceive(session.$error.removeDuplicates().dropFirst()) { error in
@@ -387,14 +432,26 @@ struct PlayerScreen: View {
             }
     }
 
-    private func restoreFromBackground() {
-        guard scenePhase == .active, backgroundPlayback != .foreground, surface.pipPhase != .starting else { return }
-        backgroundPlayback = .foreground
-        if surface.pipActive { surface.stopPictureInPicture() }
+    private func updateBackgroundPlayback() {
+        if scenePhase == .active {
+            guard backgroundPlayback != .foreground, surface.pipPhase != .starting else { return }
+            backgroundPlayback = .foreground
+            surface.setVideoLayerAttached(true)
+            if surface.pipActive { surface.stopPictureInPicture() }
+        } else if scenePhase == .background && !detailVisible {
+            if surface.pipInProgress {
+                if backgroundPlayback == .foreground { backgroundPlayback = .waiting }
+            } else if app.backgroundPlayback {
+                if backgroundPlayback != .suspended { backgroundPlayback = .audio }
+                surface.setVideoLayerAttached(false)
+            } else if backgroundPlayback != .suspended {
+                backgroundPlayback = .waiting
+            }
+        }
     }
 
     private func suspendBackgroundPlayback() {
-        guard UIApplication.shared.applicationState == .background, !surface.pipInProgress,
+        guard UIApplication.shared.applicationState == .background, !app.backgroundPlayback, !surface.pipInProgress,
               backgroundPlayback != .suspended else { return }
         backgroundPlayback = .suspended
         session.suspend()
@@ -411,6 +468,11 @@ struct PlayerScreen: View {
     private func setCleanScreen(_ enabled: Bool) {
         explicitCleanScreen = enabled
         cleanScreen = enabled
+    }
+
+    private func setPortraitImmersive(_ enabled: Bool) {
+        portraitImmersive = enabled
+        setCleanScreen(enabled)
     }
 
     private func videoTapped(at fraction: CGFloat) {
@@ -502,10 +564,92 @@ struct PlayerScreen: View {
         session.endDragSeek(from: start, commit: false)
     }
 
+    private func landscapeEpisodeEnded(_ translation: CGFloat, _ velocity: CGFloat) {
+        guard landscape, !locked, inlineForeground, !session.scrubbing else { return }
+        let step = PlayerGestureRules.episodeDirection(translation: Double(translation), velocity: Double(velocity), height: Double(pageHeight))
+        if step != 0 { session.go(to: session.index + step) }
+    }
+
+    private func landscapeVerticalBegan(_ kind: LandscapeGestureKind) {
+        guard landscape, !locked, inlineForeground, seekDragStart == nil, !session.holding else { return }
+        gestureHudHideTask?.cancel()
+        gestureHudHideTask = nil
+        let start: Double
+        switch kind {
+        case .brightness:
+            start = SystemBrightnessController.currentLevel()
+        case .volume:
+            volumeController.beginGesture()
+            start = volumeController.currentLevel()
+        case .horizontalSeek, .switchEpisode:
+            return
+        }
+        verticalGestureStart = start
+        verticalGestureActive = true
+        gestureHudKind = kind
+        gestureHudLevel = start
+    }
+
+    private func landscapeVerticalChanged(_ kind: LandscapeGestureKind, _ totalDy: CGFloat) {
+        guard verticalGestureActive, landscape, inlineForeground, !locked else { return }
+        let next = PlayerGestureRules.adjustedVerticalLevel(
+            startLevel: verticalGestureStart,
+            totalDy: Double(totalDy),
+            containerHeight: Double(max(pageHeight, 1)),
+            maxSpan: 360
+        )
+        let applied: Double
+        switch kind {
+        case .brightness:
+            applied = SystemBrightnessController.setLevel(next)
+        case .volume:
+            applied = volumeController.setLevel(next)
+        case .horizontalSeek, .switchEpisode:
+            return
+        }
+        gestureHudKind = kind
+        gestureHudLevel = applied
+    }
+
+    private func landscapeVerticalEnded() {
+        guard verticalGestureActive else { return }
+        let wasVolume = gestureHudKind == .volume
+        verticalGestureActive = false
+        if wasVolume { volumeController.endGesture() }
+        scheduleGestureHudHide()
+    }
+
+    private func landscapeVerticalCancelled() {
+        let wasVolume = gestureHudKind == .volume
+        verticalGestureActive = false
+        if wasVolume { volumeController.endGesture() }
+        scheduleGestureHudHide()
+    }
+
+    private func scheduleGestureHudHide() {
+        gestureHudHideTask?.cancel()
+        gestureHudHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(750))
+            guard !Task.isCancelled, !verticalGestureActive else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+                gestureHudKind = nil
+            }
+        }
+    }
+
+    private func clearLandscapeGestureHud() {
+        gestureHudHideTask?.cancel()
+        gestureHudHideTask = nil
+        if gestureHudKind == .volume { volumeController.endGesture() }
+        verticalGestureActive = false
+        gestureHudKind = nil
+    }
+
     private func updatePlayerGeometry(_ size: CGSize) {
         if pageWidth != size.width || pageHeight != size.height {
             resetDetailSwipe()
             resetEpisodePaging()
+            clearLandscapeGestureHud()
         }
         pageWidth = max(size.width, 1)
         pageHeight = max(size.height, 1)
@@ -612,7 +756,8 @@ struct PlayerScreen: View {
     }
 
     private var shouldAutoHideChrome: Bool {
-        landscape && !chromeHidden && session.isPlaying && !session.scrubbing && !sheetVisible && detailSwipe == nil && !pageMoving
+        landscape && !chromeHidden && session.isPlaying && !session.scrubbing && !sheetVisible
+            && !verticalGestureActive && !voiceOver && !switchControl && detailSwipe == nil && !pageMoving
     }
 
     private func enterFullScreen() { requestOrientation(.landscape) }
@@ -777,7 +922,21 @@ struct PlayerScreen: View {
                 .accessibilityIdentifier(landscape ? "player.exitFullScreen" : "player.close")
             if landscape { dramaTitle; episodeHeading(session.episode) }
             Spacer(minLength: 6)
-            Button { moreVisible = true } label: {
+            if landscape {
+                PlayerSystemStatusView()
+                Menu {
+                    Picker("清晰度", selection: Binding(get: { app.quality }, set: session.setQuality)) {
+                        ForEach(VideoQuality.allCases) { quality in Text(quality.label).tag(quality) }
+                    }
+                } label: {
+                    Text(app.quality.label).font(.footnote.weight(.semibold)).padding(.horizontal, 8).frame(minHeight: 44)
+                }.accessibilityLabel("清晰度").accessibilityIdentifier("player.quality")
+                if surface.pipPossible {
+                    Button(action: surface.startPictureInPicture) { AppControlIcon(name: "pip.enter") }
+                        .accessibilityLabel("小窗播放").accessibilityIdentifier("player.pip")
+                }
+            }
+            Button { moreSubview = .main; moreVisible = true } label: {
                 AppControlIcon(name: "ellipsis")
             }.accessibilityLabel("更多").accessibilityIdentifier("player.more")
         }.buttonStyle(.plain).shadow(color: .black.opacity(0.55), radius: 2, y: 1)
@@ -817,8 +976,7 @@ struct PlayerScreen: View {
 
     private var resumeButton: some View {
         Button(action: session.toggle) {
-            Image(systemName: "play.fill").font(.system(size: 40, weight: .semibold))
-                .shadow(radius: 4).frame(width: 64, height: 64).contentShape(Rectangle())
+            RoundedPlayIcon().contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityLabel("继续播放").accessibilityIdentifier("player.resume")
     }
 
@@ -850,7 +1008,27 @@ struct PlayerScreen: View {
             HStack(spacing: 10) {
                 Text(timeLabel(session.scrubbing ? session.previewPosition : session.position)).font(.caption.monospacedDigit()).frame(minWidth: 36)
                     .accessibilityIdentifier("player.elapsed")
-                Slider(value: Binding(get: { session.scrubbing ? session.previewPosition : session.position }, set: { session.previewPosition = $0 }), in: 0...max(session.duration, 1), onEditingChanged: session.setSeeking).tint(session.app.appearance.accent).disabled(session.duration <= 0).accessibilityLabel("播放进度")
+                if landscape {
+                    Slider(value: Binding(get: { session.scrubbing ? session.previewPosition : session.position },
+                                          set: { session.previewPosition = $0 }),
+                           in: 0...max(session.duration, 1), onEditingChanged: session.setSeeking)
+                        .tint(app.appearance.accent).disabled(session.duration <= 0).accessibilityLabel("播放进度")
+                } else {
+                    ThinPortraitSeekBar(value: session.scrubbing ? session.previewPosition : session.position,
+                                        duration: session.duration,
+                                        enabled: session.rendered && !session.pausedBySleepTimer && session.error == nil,
+                                        onScrubChanged: { value in
+                                            if !session.scrubbing { session.setSeeking(true) }
+                                            if session.scrubbing { session.previewPosition = value }
+                                        },
+                                        onScrubEnded: { value in
+                                            guard session.scrubbing else { return }
+                                            session.previewPosition = value
+                                            session.setSeeking(false)
+                                        },
+                                        onScrubCancelled: { session.scrubbing = false })
+                        .id(session.playID)
+                }
                 Text(timeLabel(session.duration)).font(.caption.monospacedDigit()).foregroundStyle(.white.opacity(0.6)).frame(minWidth: 36)
             }
             HStack(spacing: 8) {
@@ -866,6 +1044,20 @@ struct PlayerScreen: View {
     }
 
     private var speedLabel: String { PlaybackSpeed.label(session.app.speed) }
+
+    private var moreSheet: some View {
+        PlayerMoreSheet(model: app, session: session, sleepTimer: session.sleepTimer,
+                        pipPossible: surface.pipPossible, pipActive: surface.pipActive,
+                        portraitImmersive: portraitImmersive, isPortrait: !landscape, subview: $moreSubview,
+                        onTogglePiP: { togglePiPAfterMoreDismisses = true },
+                        onCleanScreen: {
+                            if landscape { setCleanScreen(true) }
+                            else { setPortraitImmersive(!portraitImmersive) }
+                        },
+                        onDismiss: { moreVisible = false })
+            .presentationDetents([.height(moreSubview == .timer ? 500 : 410), .large])
+            .presentationDragIndicator(.visible)
+    }
 
 }
 

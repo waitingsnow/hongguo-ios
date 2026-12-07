@@ -16,11 +16,18 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     @Published private(set) var pipPhase: PiPPhase = .idle
     var pipInProgress: Bool { pipPhase != .idle }
     var pipActive: Bool { pipPhase == .active }
+    @Published private(set) var pipPossible = false
     var onPiPEnd: (() -> Void)?
     private var pip: AVPictureInPictureController?
     private var playerSubscription: AnyCancellable?
     private var playIDSubscription: AnyCancellable?
     private var automaticPiPSubscription: AnyCancellable?
+    private var pipObservation: NSKeyValueObservation?
+    private var backgroundPlaybackSubscription: AnyCancellable?
+    private var automaticPiPEnabled = false
+    private var videoLayerAttached = true
+    private var manualPiPWaitingForAvailability = false
+    private var manualPiPStartTimeout: Task<Void, Never>?
     private weak var session: PlayerSession?
 
     override init() {
@@ -34,9 +41,12 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
 
     func bind(_ session: PlayerSession) {
         guard self.session !== session else { return }
+        if self.session != nil { unbind() }
         self.session = session
         view.onReadinessChange = { [weak self, weak session] item, ready in
-            guard ready, let item, let self, let ticket = session?.firstFrame(for: item) else { return }
+            guard let self else { return }
+            self.updatePiPAvailability()
+            guard ready, let item, let ticket = session?.firstFrame(for: item) else { return }
             guard self.displayedPlayID != ticket else { return }
             self.displayedPlayID = ticket
             self.heldFrame = nil
@@ -45,14 +55,17 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
             guard let self, let session else { return }
             if session.currentPlaybackItem == nil { self.holdDisplayedFrame(ticket: session.playID) }
         }
-        playerSubscription = session.$player.sink { [weak self] player in self?.view.setPlayer(player) }
-        guard pip == nil, pipSupported, let controller = AVPictureInPictureController(playerLayer: view.playerLayer) else { return }
-        controller.delegate = self
-        // Leaving the app while an episode plays continues it in the small window when 设置 allows it.
-        automaticPiPSubscription = session.app.$automaticPictureInPicture.sink { [weak controller] enabled in
-            controller?.canStartPictureInPictureAutomaticallyFromInline = enabled
+        playerSubscription = session.$player.sink { [weak self] player in
+            guard let self else { return }
+            self.view.setPlayer(self.videoLayerAttached ? player : nil)
+            self.updatePiPAvailability()
         }
-        pip = controller
+        automaticPiPSubscription = session.app.$automaticPictureInPicture.sink { [weak self, weak session] enabled in
+            self?.setAutomaticPiP(enabled && session?.app.backgroundPlayback == false)
+        }
+        backgroundPlaybackSubscription = session.app.$backgroundPlayback.sink { [weak self, weak session] enabled in
+            self?.setAutomaticPiP(!enabled && session?.app.automaticPictureInPicture == true)
+        }
     }
 
     private func holdDisplayedFrame(ticket: UUID) {
@@ -63,16 +76,97 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     }
 
     func unbind() {
+        clearManualPiPRequest()
         pip?.stopPictureInPicture()
-        pip?.delegate = nil; pip = nil
+        releasePiPController()
         playerSubscription = nil; playIDSubscription = nil; automaticPiPSubscription = nil
+        backgroundPlaybackSubscription = nil
+        session?.setPictureInPicture(false)
         view.onReadinessChange = nil
         view.setPlayer(nil)
         heldFrame = nil; displayedPlayID = nil
-        onPiPEnd = nil; pipPhase = .idle; session = nil
+        onPiPEnd = nil; pipPhase = .idle; pipPossible = false; session = nil
+        videoLayerAttached = true; automaticPiPEnabled = false
     }
 
-    func stopPictureInPicture() { pip?.stopPictureInPicture() }
+    func setVideoLayerAttached(_ attached: Bool) {
+        guard videoLayerAttached != attached else { return }
+        videoLayerAttached = attached
+        view.setPlayer(attached ? session?.player : nil)
+        updatePiPAvailability()
+    }
+
+    private func setAutomaticPiP(_ enabled: Bool) {
+        automaticPiPEnabled = enabled
+        pip?.canStartPictureInPictureAutomaticallyFromInline = enabled
+        if enabled {
+            _ = preparePiPController()
+        } else if !pipInProgress {
+            // AVKit's inline flag alone does not veto automatic entry for all layouts.
+            releasePiPController()
+        }
+        updatePiPAvailability()
+    }
+
+    private func preparePiPController() -> AVPictureInPictureController? {
+        if let pip { return pip }
+        guard pipSupported, let controller = AVPictureInPictureController(playerLayer: view.playerLayer) else { return nil }
+        controller.delegate = self
+        controller.canStartPictureInPictureAutomaticallyFromInline = automaticPiPEnabled
+        pip = controller
+        pipObservation = controller.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] controller, _ in
+            Task { @MainActor [weak controller] in
+                guard let self, let controller, self.pip === controller else { return }
+                self.updatePiPAvailability()
+                self.startManualPiPIfPossible(controller)
+            }
+        }
+        return controller
+    }
+
+    private func releasePiPController() {
+        pipObservation = nil
+        pip?.delegate = nil
+        pip?.contentSource = nil
+        pip = nil
+    }
+
+    private func updatePiPAvailability() {
+        // In manual mode the button must be usable before a controller is registered with AVKit.
+        let layer = view.playerLayer
+        let possible = pipActive || (pip?.isPictureInPicturePossible ?? (pipSupported && layer.player != nil && layer.isReadyForDisplay))
+        if pipPossible != possible { pipPossible = possible }
+    }
+
+    func startPictureInPicture() {
+        guard pipPossible, !pipInProgress, let controller = preparePiPController() else { return }
+        pipPhase = .starting
+        manualPiPWaitingForAvailability = true
+        // A new controller may report readiness later. Release it if AVKit never starts the transition.
+        manualPiPStartTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            self?.endPictureInPicture()
+        }
+        startManualPiPIfPossible(controller)
+    }
+
+    func stopPictureInPicture() {
+        if manualPiPWaitingForAvailability { endPictureInPicture() }
+        else { pip?.stopPictureInPicture() }
+    }
+
+    private func startManualPiPIfPossible(_ controller: AVPictureInPictureController) {
+        guard manualPiPWaitingForAvailability, controller.isPictureInPicturePossible else { return }
+        manualPiPWaitingForAvailability = false
+        controller.startPictureInPicture()
+    }
+
+    private func clearManualPiPRequest() {
+        manualPiPWaitingForAvailability = false
+        manualPiPStartTimeout?.cancel()
+        manualPiPStartTimeout = nil
+    }
 
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
         Task { @MainActor in
@@ -80,12 +174,17 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
             self.pipPhase = .starting
         }
     }
+
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
         Task { @MainActor in
             guard self.pip === controller else { return }
+            self.clearManualPiPRequest()
             self.pipPhase = .active
+            self.session?.setPictureInPicture(true)
+            self.updatePiPAvailability()
         }
     }
+
     nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         Task { @MainActor in self.endPictureInPicture(controller) }
     }
@@ -95,7 +194,15 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
 
     private func endPictureInPicture(_ controller: AVPictureInPictureController) {
         guard pip === controller else { return }
+        endPictureInPicture()
+    }
+
+    private func endPictureInPicture() {
+        clearManualPiPRequest()
         pipPhase = .idle
+        session?.setPictureInPicture(false)
+        if !automaticPiPEnabled { releasePiPController() }
+        updatePiPAvailability()
         onPiPEnd?()
     }
     nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController,
@@ -149,7 +256,9 @@ enum InterfaceOrientationLock {
     }
 
     static func lockLandscape(in scene: UIWindowScene) -> Bool {
-        let orientation = scene.effectiveGeometry.interfaceOrientation
+        let orientation: UIInterfaceOrientation
+        if #available(iOS 26.0, *) { orientation = scene.effectiveGeometry.interfaceOrientation }
+        else { orientation = scene.interfaceOrientation }
         switch orientation {
         case .landscapeLeft: lockedMask = .landscapeLeft
         case .landscapeRight: lockedMask = .landscapeRight
@@ -267,6 +376,9 @@ enum EpisodePageSwipe {
 struct VideoGestureView: UIViewRepresentable {
     let enabled: Bool
     let locked: Bool
+    let landscape: Bool
+    let canSeek: Bool
+    let gestureSettings: PlayerGestureSettings
     let tap: (CGFloat) -> Void
     let doubleTap: (CGFloat) -> Void
     let holdBegan: (SpeedLockZone) -> Bool
@@ -282,9 +394,15 @@ struct VideoGestureView: UIViewRepresentable {
     let detailDragEnded: (CGFloat, CGFloat) -> Void
     let detailDragCancelled: () -> Void
     let exitFullScreen: () -> Void
+    let seekBegan: () -> Void
     let seekChanged: (CGFloat) -> Void
     let seekEnded: (CGFloat) -> Void
     let seekCancelled: () -> Void
+    let landscapeEpisodeEnded: (CGFloat, CGFloat) -> Void
+    let landscapeVerticalBegan: (LandscapeGestureKind) -> Void
+    let landscapeVerticalChanged: (LandscapeGestureKind, CGFloat) -> Void
+    let landscapeVerticalEnded: () -> Void
+    let landscapeVerticalCancelled: () -> Void
     let pinched: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -323,12 +441,13 @@ struct VideoGestureView: UIViewRepresentable {
         private var holdDrag: HoldDrag?
         private var navigationDirection: HorizontalSwipeDirection?
         private var paging = false
+        private var landscapeDrag: LandscapeGestureKind?
         private var lastPageSample: (velocity: CGFloat, time: TimeInterval)?
 
         init(_ parent: VideoGestureView) { self.parent = parent }
 
         @objc func pinchChanged(_ gesture: UIPinchGestureRecognizer) {
-            guard navigationDirection == nil, !paging else { return }
+            guard navigationDirection == nil, !paging, landscapeDrag == nil else { return }
             if gesture.state == .began { pinchDecided = false }
             guard gesture.state == .changed, !pinchDecided, gesture.scale >= 1.18 || gesture.scale <= 0.85 else { return }
             pinchDecided = true
@@ -381,6 +500,10 @@ struct VideoGestureView: UIViewRepresentable {
             guard let view = gesture.view else { return }
             let coordinateSpace = view.window ?? view
             let translation = gesture.translation(in: coordinateSpace)
+            if let kind = landscapeDrag {
+                handleLandscapeDrag(kind, gesture: gesture, in: coordinateSpace, width: view.bounds.width)
+                return
+            }
             if let direction = navigationDirection {
                 switch gesture.state {
                 case .began:
@@ -429,13 +552,69 @@ struct VideoGestureView: UIViewRepresentable {
             default: break
             }
         }
+
+        private func handleLandscapeDrag(_ kind: LandscapeGestureKind, gesture: UIPanGestureRecognizer,
+                                         in coordinateSpace: UIView, width: CGFloat) {
+            let translation = gesture.translation(in: coordinateSpace)
+            let fraction = translation.x / max(width, 1)
+            switch gesture.state {
+            case .began:
+                if kind == .horizontalSeek {
+                    gesture.setTranslation(.zero, in: coordinateSpace)
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    parent.seekBegan()
+                } else if kind != .switchEpisode {
+                    gesture.setTranslation(.zero, in: coordinateSpace)
+                    parent.landscapeVerticalBegan(kind)
+                }
+            case .changed:
+                if kind == .horizontalSeek { parent.seekChanged(fraction) }
+                else if kind != .switchEpisode { parent.landscapeVerticalChanged(kind, translation.y) }
+            case .ended:
+                landscapeDrag = nil
+                switch kind {
+                case .horizontalSeek: parent.seekEnded(fraction)
+                case .switchEpisode: parent.landscapeEpisodeEnded(translation.y, gesture.velocity(in: coordinateSpace).y)
+                case .brightness, .volume: parent.landscapeVerticalEnded()
+                }
+            case .cancelled, .failed:
+                landscapeDrag = nil
+                let cancel = kind == .horizontalSeek ? parent.seekCancelled : parent.landscapeVerticalCancelled
+                if kind != .switchEpisode { Task { @MainActor in cancel() } }
+            default: break
+            }
+        }
+
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let view = pan.view else { return true }
             navigationDirection = nil
             paging = false
+            landscapeDrag = nil
             guard holdDrag == nil, pan.numberOfTouches <= 1 else { return false }
-            let translation = pan.translation(in: view.window ?? view)
-            let movement = translation == .zero ? pan.velocity(in: view.window ?? view) : translation
+            let coordinateSpace = view.window ?? view
+            let translation = pan.translation(in: coordinateSpace)
+            let movement = translation == .zero ? pan.velocity(in: coordinateSpace) : translation
+            if parent.landscape {
+                let location = pan.location(in: coordinateSpace)
+                let start = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
+                let bounds = coordinateSpace.bounds
+                let safe = coordinateSpace.safeAreaInsets
+                if PlayerGestureRules.mayStartLandscapeDrag(
+                    downX: Double(start.x), downY: Double(start.y), width: Double(bounds.width), height: Double(bounds.height),
+                    leftEdge: Double(max(safe.left, 20)), rightEdge: Double(max(safe.right, 20)),
+                    topEdge: Double(max(safe.top + 12, 44)), bottomEdge: Double(max(safe.bottom + 8, 32))
+                ) {
+                    let kind = PlayerGestureRules.resolveLandscapeGestureKind(
+                        downX: Double(start.x), width: Double(bounds.width), dx: Double(movement.x),
+                        dy: Double(movement.y), settings: parent.gestureSettings)
+                    guard let kind, kind != .horizontalSeek || parent.canSeek else { return false }
+                    landscapeDrag = kind
+                    return true
+                }
+                navigationDirection = HorizontalSwipeDirection(movement: movement)
+                return (start.x <= max(safe.left, 20) && navigationDirection == .right && parent.allowsRightSwipe)
+                    || (start.x >= bounds.width - max(safe.right, 20) && navigationDirection == .left)
+            }
             if abs(movement.y) > abs(movement.x) * 1.15 {
                 paging = true
                 return true

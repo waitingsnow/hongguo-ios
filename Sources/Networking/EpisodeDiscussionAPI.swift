@@ -1,6 +1,6 @@
 import Foundation
 
-struct EpisodeComment: Identifiable, Equatable, Sendable {
+struct EpisodePreviewComment: Identifiable, Equatable, Sendable {
     let id: String
     let text: String
     let author: String
@@ -8,7 +8,7 @@ struct EpisodeComment: Identifiable, Equatable, Sendable {
 }
 
 struct EpisodeCommentPreview: Equatable, Sendable {
-    let items: [EpisodeComment]
+    let items: [EpisodePreviewComment]
     let totalCount: Int?
     var seriesFavoriteCount: Int? = nil
     var previewCount: Int { items.count }
@@ -107,7 +107,7 @@ enum EpisodeDiscussionAPI {
         return URL(string: "\(WebsiteCatalog.base)/player/\(seriesID)/\(episodeID)")
     }
 
-    static func comments(seriesID: String, episodeID: String) async throws -> [EpisodeComment] {
+    static func comments(seriesID: String, episodeID: String) async throws -> [EpisodePreviewComment] {
         try await preview(seriesID: seriesID, episodeID: episodeID).items
     }
 
@@ -180,7 +180,7 @@ enum EpisodeDiscussionAPI {
 
         var seen = Set<String>()
         var containsTextField = false
-        let items: [EpisodeComment] = try reviews.compactMap { value in
+        let items: [EpisodePreviewComment] = try reviews.compactMap { value in
             guard let review = value as? [String: Any], let content = review["content"] as? String else { return nil }
             containsTextField = true
             let text = content.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -190,7 +190,7 @@ enum EpisodeDiscussionAPI {
             let identity = try ProtocolJSON.data([seriesID, episodeID, author, created, text])
             let id = HGCrypto.sha256(identity).hexString
             guard seen.insert(id).inserted else { return nil }
-            return EpisodeComment(id: id, text: text, author: author)
+            return EpisodePreviewComment(id: id, text: text, author: author)
         }
         guard reviews.isEmpty || containsTextField else { throw ReadError.unexpectedPage }
         let total = ProtocolJSON.nonnegativeCount(preview["total_count"])

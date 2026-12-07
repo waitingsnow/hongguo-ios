@@ -40,18 +40,24 @@ struct AccountMetadataSelfTest {
         let nestedTitle = AccountRules.detailMetadata(["data": [["book_id": id, "video_data": ["book_name": "嵌套剧名"]]]], requested: [id])
         try check(nestedTitle[id]?.title == "嵌套剧名", "nested-canonical-title-fills-blank-outer-title")
 
-        let values = (1...120).map { drama(String($0)) }
+        let values = (1...75).map { drama(String($0)) }
         let duplicate = drama("1")
         var batches = [[String]]()
-        let pages = try await AccountRules.completeListMetadata(values + [duplicate], previous: [drama("51", title: "缓存第51部")]) { ids in
+        let pages = try await AccountRules.completeListMetadata(values + [duplicate], previous: [drama("41", title: "缓存第41部")]) { ids in
             batches.append(ids)
-            if ids.first == "51" { return [:] }
+            if ids.count == 20 && ids.first == "21" { return [:] }
+            if let first = ids.first.flatMap(Int.init), (41...60).contains(first) { return [:] }
             return ["data": ids.map { ["book_id": $0, "book_name": "第\($0)部"] }]
         }
-        try check(batches.map(\.count) == [50, 50, 20] && batches.flatMap { $0 } == values.map(\.id)
-                  && pages.map(\.id) == (values + [duplicate]).map(\.id), "bounded-deduplicated-requests-and-unchanged-output-order")
-        try check(pages[50].title == "缓存第51部" && pages[100].title == "第101部" && pages.last == pages.first,
+        try check(batches.map(\.count) == [20, 20, 10, 10, 20, 10, 5, 5, 10, 5, 5, 15]
+                  && batches.filter { $0.contains("1") }.count == 1
+                  && pages.map(\.id) == (values + [duplicate]).map(\.id), "bounded-batches-and-split-retries-preserve-order")
+        try check(pages[20].title == "第21部" && pages[39].title == "第40部", "split-retry-recovers-failed-20-id-batch")
+        try check(pages[40].title == "缓存第41部" && pages[41].title == "剧集" && pages[60].title == "第61部" && pages.last == pages.first,
                   "unavailable-batch-keeps-cache-and-allows-later-batches")
+        let precise = try ProtocolJSON.object(Data("{\"data\":[{\"book_id\":7702763145030290457,\"book_name\":\"长编号\"}]}".utf8))
+        let longID = try await AccountRules.enrichDramas([placeholder], previous: []) { _ in precise }
+        try check(longID[0].id == id && longID[0].title == "长编号", "nineteen-digit-id-remains-exact")
 
         let older = LibraryEntry(drama: known, episodeID: "801", episodeIndex: 2, position: 5, updatedAt: Date(timeIntervalSince1970: 100))
         let recent = LibraryEntry(drama: placeholder, episodeID: "802", episodeIndex: 12, position: 34, updatedAt: Date(timeIntervalSince1970: 200))
@@ -61,10 +67,9 @@ struct AccountMetadataSelfTest {
                   "older-record-fills-metadata-without-rewinding-progress")
         try check(AccountRules.mergeHistory(progress: [older], records: [recent]) == [expected],
                   "newer-record-keeps-fields-from-older-progress")
-
         let task = Task {
             try await AccountRules.completeListMetadata(values, previous: []) { ids in
-                try check(ids.first == "1", "cancelled-enrichment-started-another-batch")
+                try check(ids == Array(values.prefix(20).map(\.id)), "cancelled-enrichment-started-another-batch")
                 withUnsafeCurrentTask { $0?.cancel() }
                 return [:]
             }
@@ -73,6 +78,6 @@ struct AccountMetadataSelfTest {
             _ = try await task.value
             throw HGError.message("FAIL cancelled-enrichment-returned")
         } catch is CancellationError { }
-        print("PASS account metadata: scoped cache, nested details, partial batches, history progress and cancellation")
+        print("PASS account metadata: cache, exact IDs, nested details, bounded split retries, history progress and cancellation")
     }
 }

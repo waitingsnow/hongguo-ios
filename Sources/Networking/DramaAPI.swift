@@ -111,7 +111,7 @@ actor DramaAPI {
     private var registrationCooldown = PlaybackRegistration.Cooldown()
     private var successfulPlaybackIdentity: RegisteredIdentity?
     private var relatedCache: [String: [RelatedWork]] = [:]
-    private var releaseCache: [String: String] = [:]
+    private var releaseCache: [String: (text: String, publishAtMs: Int64)] = [:]
     private let suggestionWebID = UUID().uuidString.lowercased()
     private var filterCache: [String: [FilterGroup]] = [:]
     private var comicRankPager: ComicRankPager?
@@ -194,15 +194,19 @@ actor DramaAPI {
     /// title answers a reservation card (`subscribe_items`) with the official `sub_info` (such as 预计11月21日上线) and a
     /// `schedule_publish_time` in seconds (observed 2026-11-10, Android issue #3). Only a card with the same id counts.
     func upcomingRelease(id: String, title: String) async throws -> String {
+        guard let release = try await upcomingReleaseSchedule(id: id, title: title) else { return "" }
+        return releaseLabel(release.text, publishAtMs: release.publishAtMs)
+    }
+
+    func upcomingReleaseSchedule(id: String, title: String) async throws -> (text: String, publishAtMs: Int64)? {
         let query = String(title.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
-        guard ProtocolJSON.identifier(id) != nil, !query.isEmpty else { return "" }
+        guard ProtocolJSON.identifier(id) != nil, !query.isEmpty else { return nil }
         if let cached = releaseCache[id] { return cached }
         let response = try await api(path: "/reading/bookapi/search/tab/v", extra: [["query",query],["tab_name","feed"],["search_source","1"],
             ["offset","0"],["count","10"],["use_correct","true"]])
-        guard let release = Self.upcomingRelease(response, id: id) else { return "" }
-        let label = releaseLabel(release.text, publishAtMs: release.publishAtMs)
-        if !label.isEmpty { releaseCache[id] = label }
-        return label
+        let release = Self.upcomingRelease(response, id: id)
+        releaseCache[id] = release
+        return release
     }
 
     /// The reservation card with id `id` in a search response: its official text and its time in milliseconds (0 if absent).
@@ -231,48 +235,49 @@ actor DramaAPI {
     func search(query: String, offset: Int, forceRefresh: Bool = false) async throws -> DramaPage {
         let keyword = String(query.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)), start = max(0, offset)
         guard !keyword.isEmpty else { return DramaPage(dramas: [], hasMore: false, nextOffset: start) }
-        do {
-            searchCursors = searchCursors.filter { Date().timeIntervalSince($0.value.fetchedAt) <= 600 }
-            if searchCursors[keyword] == nil, searchCursors.count >= 16, let oldest = searchCursors.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key { searchCursors.removeValue(forKey: oldest) }
-            var cursor = forceRefresh ? SearchCursor() : searchCursors[keyword] ?? SearchCursor()
-            var known = Set(cursor.results.map(\.id))
-            for _ in 0..<8 {
-                if cursor.results.count >= start + 20 || !cursor.hasMore { break }
-                var extra = [["query",keyword],["tab_name","feed"],["search_source","1"],["offset",String(cursor.upstreamOffset)],["count","10"],["use_correct","true"]]
-                if !cursor.passback.isEmpty { extra.append(["passback",cursor.passback]) }
-                if !cursor.searchID.isEmpty { extra.append(["search_id",cursor.searchID]) }
-                let response = try await api(path: "/reading/bookapi/search/tab/v", extra: extra)
-                let tab = ProtocolJSON.dictionary(ProtocolJSON.array(response["search_tabs"]).first)
-                let raw = ProtocolJSON.array(tab["data"])
-                for value in raw { if let drama = parseSearch(ProtocolJSON.dictionary(value)), known.insert(drama.id).inserted { cursor.results.append(drama) } }
-                let next = ProtocolJSON.integer(tab["next_offset"])
-                let advance = next > cursor.upstreamOffset ? next : cursor.upstreamOffset + raw.count
-                cursor.hasMore = ProtocolJSON.bool(tab["has_more"]) && !raw.isEmpty && advance > cursor.upstreamOffset
-                cursor.upstreamOffset = advance
-                let passback = ProtocolJSON.text(tab["passback"]), searchID = ProtocolJSON.text(tab["search_id"])
-                if !passback.isEmpty { cursor.passback = passback }; if !searchID.isEmpty { cursor.searchID = searchID }
+        searchCursors = searchCursors.filter { Date().timeIntervalSince($0.value.fetchedAt) <= 600 }
+        if searchCursors[keyword] == nil, searchCursors.count >= 16, let oldest = searchCursors.min(by: { $0.value.fetchedAt < $1.value.fetchedAt })?.key { searchCursors.removeValue(forKey: oldest) }
+        var cursor = forceRefresh ? SearchCursor() : searchCursors[keyword] ?? SearchCursor()
+        var known = Set(cursor.results.map(\.id))
+        for _ in 0..<8 {
+            if cursor.results.count >= start + 20 || !cursor.hasMore { break }
+            var extra = [["query",keyword],["tab_name","feed"],["search_source","1"],["offset",String(cursor.upstreamOffset)],["count","10"],["use_correct","true"]]
+            if !cursor.passback.isEmpty { extra.append(["passback",cursor.passback]) }
+            if !cursor.searchID.isEmpty { extra.append(["search_id",cursor.searchID]) }
+            let response: [String: Any]
+            do {
+                response = try await api(path: "/reading/bookapi/search/tab/v", extra: extra)
+            } catch {
+                try Task.checkCancellation()
+                guard cursor.results.count > start else { throw error }
+                break // Keep this page's results and retry the failed upstream page on the next request.
             }
-            try Task.checkCancellation()
-            searchCursors[keyword] = cursor
-            let page = Array(cursor.results.dropFirst(start).prefix(20))
-            if !page.isEmpty { return DramaPage(dramas: page, hasMore: start + page.count < cursor.results.count || cursor.hasMore, nextOffset: start + page.count) }
-            return try await webSearch(keyword, offset: start)
-        } catch {
-            try Task.checkCancellation()
-            let fallback = try? await webSearch(keyword, offset: start)
-            if let fallback, !fallback.dramas.isEmpty { return fallback }
-            throw error
+            let tab = ProtocolJSON.dictionary(ProtocolJSON.array(response["search_tabs"]).first)
+            let raw = ProtocolJSON.array(tab["data"])
+            for value in raw { if let drama = parseSearch(ProtocolJSON.dictionary(value)), known.insert(drama.id).inserted { cursor.results.append(drama) } }
+            let next = ProtocolJSON.integer(tab["next_offset"])
+            let advance = next > cursor.upstreamOffset ? next : cursor.upstreamOffset + raw.count
+            cursor.hasMore = ProtocolJSON.bool(tab["has_more"]) && !raw.isEmpty && advance > cursor.upstreamOffset
+            cursor.upstreamOffset = advance
+            let passback = ProtocolJSON.text(tab["passback"]), searchID = ProtocolJSON.text(tab["search_id"])
+            if !passback.isEmpty { cursor.passback = passback }; if !searchID.isEmpty { cursor.searchID = searchID }
         }
+        try Task.checkCancellation()
+        searchCursors[keyword] = cursor
+        let page = Array(cursor.results.dropFirst(start).prefix(20))
+        return DramaPage(dramas: page, hasMore: !page.isEmpty && (start + page.count < cursor.results.count || cursor.hasMore), nextOffset: start + page.count)
     }
 
     func detail(drama: Drama, forceRefresh: Bool = false) async throws -> DramaDetail {
         guard ProtocolJSON.identifier(drama.id) != nil else { throw HGError.message("剧集编号无效") }
         if !forceRefresh, let cached = detailCache[drama.id], (detailExpiry[drama.id] ?? .distantPast) > Date() { return cached }
-        do {
-            let biz: [String: Any] = ["detail_page_version":0, "disable_digg_stat":false,
-                "image_shrink_datas_str":"W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d",
-                "need_all_video_definition":false, "need_mp4_align":false, "screen_width_px":"900", "source":7, "use_os_player":false, "use_server_dns":false]
-            let response = try await api(path: "/novel/player/multi_video_detail/preload/v1", body: ["biz_param":biz, "dr_scene":"preload", "series_id":drama.id])
+        let biz: [String: Any] = ["detail_page_version":0, "disable_digg_stat":false,
+            "image_shrink_datas_str":"W3siaW1hZ2VfdHlwZSI6MywiaW1hZ2Vfd2lkdGgiOjkwMCwic2hyaW5rX3R5cGUiOjN9LHsiaW1hZ2VfdHlwZSI6NCwiaW1hZ2Vfd2lkdGgiOjU0LCJzaHJpbmtfdHlwZSI6NH1d",
+            "need_all_video_definition":false, "need_mp4_align":false, "screen_width_px":"900", "source":7, "use_os_player":false, "use_server_dns":false]
+        // The website now lists only preview episodes. Retry empty catalogue data, never explicit refusals.
+        for attempt in 0..<3 {
+            if attempt > 0 { try await Task.sleep(nanoseconds: 400_000_000) }
+            let response = try await api(path: "/novel/player/multi_video_detail/v1", body: ["biz_param":biz, "dr_scene":"preload", "series_id":drama.id])
             let data = ProtocolJSON.dictionary(response["data"]), entry = ProtocolJSON.dictionary(data[drama.id]), video = ProtocolJSON.dictionary(entry["video_data"])
             let intro = ProtocolJSON.text(video["series_intro"])
             let episodes: [Episode] = ProtocolJSON.array(video["video_list"]).compactMap { value in
@@ -283,20 +288,17 @@ actor DramaAPI {
                 let title = rawTitle.isEmpty || (!intro.isEmpty && intro.contains(rawTitle)) ? "第\(index)集" : String(rawTitle.prefix(30))
                 return Episode(id: id, index: index, title: title)
             }.sorted { $0.index < $1.index }
-            guard !episodes.isEmpty else { throw HGError.message("暂未取得分集列表") }
+            guard !episodes.isEmpty else { continue }
             let updated = Drama(id: drama.id, title: firstText(video["series_title"], drama.title), coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)), summary: intro.isEmpty ? drama.summary : intro, episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])))
             let result = DramaDetail(drama: updated, episodes: episodes, cast: castMembers(video),
                                      favoriteCount: ProtocolJSON.nonnegativeCount(video["followed_cnt"]),
                                      hotScore: max(0, ProtocolJSON.int64(video["hot_score"])),
-                                     heatText: Self.heatText(from: video),
-                                     favorites: max(0, ProtocolJSON.int64(video["followed_cnt"])))
+                                     heatText: Self.heatText(from: video))
+            try Task.checkCancellation()
             cacheDetail(result)
             return result
-        } catch {
-            try Task.checkCancellation()
-            if let result = try? await webDetail(drama) { cacheDetail(result); return result }
-            throw error
         }
+        throw HGError.message("暂未取得分集列表")
     }
 
     func castMembers(_ video: [String: Any]) -> [CastMember] {
@@ -881,7 +883,7 @@ actor DramaAPI {
 
     private func readMobilePlayback(episodeID: String, identity: RegisteredIdentity, route: MultiModelRoute) async throws -> PlaybackRead {
         let body = try Self.mobileBody(episodeID: episodeID, route: route)
-        let device = Self.mobileDevice(identity)
+        let device = Self.deviceQuery(identity)
         let signed = try await signer.signedPlaybackV5(baseURL: route.url,
             query: device.keys.sorted().map { [$0, device[$0]!] }, body: body, device: device,
             now: Int64(Date().timeIntervalSince1970 * 1000))
@@ -898,8 +900,7 @@ actor DramaAPI {
     // Synchronized from LiuWQ0809/hongguo-android commits 675f895, 10bda56 and 1765bfa (2026-11-11, GPL-3.0-only).
 
     static let singleVideoPath = "/novel/player/video_model/v1/"
-    static let singleUserAgent = "com.phoenix.read/73532 (Linux; U; Android 16; zh_CN; 25053RT47C; Build/BP2A.250605.031.A3; "
-        + "Cronet/TTNetVersion:04657795 2026-01-23 QuicVersion:c67e9834 2025-09-08)"
+    static let singleUserAgent = PlaybackRequestProfile.mobileUserAgent
 
     private func readSinglePlayback(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
         let body = try Self.singleBody(episodeID: episodeID)
@@ -923,15 +924,10 @@ actor DramaAPI {
         try ProtocolJSON.data(["video_id":episodeID, "content_type":1, "biz_param":["need_all_video_definition":true, "video_platform":3]])
     }
 
-    /// The 7.3.5.32 player profile with keys sorted; the signature covers exactly this query string.
+    /// The shared player profile with keys sorted; the signature covers exactly this query string.
     static func singleQuery(_ identity: RegisteredIdentity, nowMs: Int64) -> String {
-        var q = PlaybackRegistration.deviceProfile
-        for name in ["host_abi", "dragon_device_type", "pv_player", "compliance_status", "need_personal_recommend", "player_so_load", "is_android_pad_screen"] {
-            q.removeValue(forKey: name)
-        }
-        for name in ["version_code", "manifest_version_code", "update_version_code"] { q[name] = "73532" }
-        q["version_name"] = "7.3.5.32"
-        q["device_id"] = identity.deviceID; q["iid"] = identity.installID; q["_rticket"] = String(nowMs)
+        var q = deviceQuery(identity)
+        q["_rticket"] = String(nowMs)
         return q.keys.sorted().map { "\(formEncode($0))=\(formEncode(q[$0]!))" }.joined(separator: "&")
     }
 
@@ -978,13 +974,13 @@ actor DramaAPI {
 
     /// The official player's version, in the query and in the signature alike.
     static func playbackDevice(_ identity: RegisteredIdentity) -> [String: String] {
-        identity.device.merging(["version_code":"73932", "manifest_version_code":"73932", "update_version_code":"73932", "pv_player":"73932", "version_name":"7.3.9.32"]) { $1 }
+        deviceQuery(identity)
     }
 
     static func playbackQuery(_ device: [String: String]) -> [[String]] {
         let order = ["iid", "device_id", "ac", "channel", "aid", "app_name", "version_code", "version_name", "device_platform", "os", "ssmix", "device_type",
                      "device_brand", "language", "os_api", "os_version", "manifest_version_code", "resolution", "dpi", "update_version_code", "host_abi",
-                     "dragon_device_type", "pv_player", "compliance_status", "need_personal_recommend", "player_so_load", "is_android_pad_screen", "cdid"]
+                     "dragon_device_type", "pv_player", "compliance_status", "need_personal_recommend", "player_so_load", "is_android_pad_screen", "cdid", "rom_version", "klink_egdi"]
         return order.compactMap { name in device[name].map { [name, $0] } }
     }
 
@@ -1151,7 +1147,6 @@ actor DramaAPI {
     }
     private func stripHTML(_ text: String) -> String { text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression) }
     private func cleanURL(_ value: String) -> String { value.replacingOccurrences(of: "\\/", with: "/").replacingOccurrences(of: "\\u002F", with: "/").replacingOccurrences(of: "\\u0026", with: "&").replacingOccurrences(of: "&amp;", with: "&") }
-    private static func encode(_ value: String) -> String { value.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~")) ?? "" }
     private static func base64(_ value: String) -> Data? {
         guard !value.isEmpty else { return nil }
         let input = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
@@ -1179,54 +1174,5 @@ actor DramaAPI {
         while plaintext.last == 0 { plaintext.removeLast() }
         guard let address = String(data: plaintext, encoding: .utf8) else { throw HGError.message("片源地址解密失败") }
         return address
-    }
-
-    private var webHeaders: [String: String] { ["User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36", "Referer":"https://hongguoduanju.com/", "Accept":"text/html,application/xhtml+xml", "Accept-Language":"zh-CN,zh;q=0.9"] }
-    private func webSearch(_ query: String, offset: Int) async throws -> DramaPage {
-        let url = URL(string: "https://hongguoduanju.com/search/" + Self.encode(query))!
-        let data = try await fetch(url: url, headers: webHeaders), html = String(decoding: data, as: UTF8.self)
-        guard let text = embeddedJSON(html, key: "searchList", opening: 91, closing: 93), let bytes = text.data(using: .utf8),
-              let wrapper = try? ProtocolJSON.object(Data("{\"rows\":".utf8) + bytes + Data("}".utf8)) else { return DramaPage(dramas: [], hasMore: false, nextOffset: offset) }
-        var seen = Set<String>()
-        let all = ProtocolJSON.array(wrapper["rows"]).compactMap { value -> Drama? in
-            let cell = ProtocolJSON.dictionary(value), inner = ProtocolJSON.dictionary(cell["video_data"])
-            let row = inner.isEmpty ? cell : inner
-            guard let drama = parseDrama(row), seen.insert(drama.id).inserted else { return nil }
-            return drama
-        }
-        let page = Array(all.dropFirst(offset).prefix(20))
-        return DramaPage(dramas: page, hasMore: offset + page.count < all.count, nextOffset: offset + page.count)
-    }
-    private func webDetail(_ drama: Drama) async throws -> DramaDetail {
-        let data = try await fetch(url: URL(string: "https://hongguoduanju.com/player/" + drama.id)!, headers: webHeaders)
-        let html = String(decoding: data, as: UTF8.self)
-        guard let text = embeddedJSON(html, key: "vid_list", opening: 91, closing: 93), let bytes = text.data(using: .utf8),
-              let wrapper = try? ProtocolJSON.object(Data("{\"rows\":".utf8) + bytes + Data("}".utf8)) else { throw HGError.message("官网暂未提供分集列表") }
-        let episodes = ProtocolJSON.array(wrapper["rows"]).enumerated().compactMap { index,value -> Episode? in
-            guard let id = ProtocolJSON.identifier(value) else { return nil }
-            return Episode(id: id, index: index + 1, title: "第\(index + 1)集")
-        }
-        guard !episodes.isEmpty else { throw HGError.message("官网暂未提供分集列表") }
-        let updated = Drama(id: drama.id, title: jsonString(html,key:"series_name") ?? drama.title, coverURL: cleanURL(jsonString(html,key:"series_cover") ?? drama.coverURL), summary: drama.summary, episodeCount: episodes.count)
-        return DramaDetail(drama: updated, episodes: episodes)
-    }
-    private func jsonString(_ text: String, key: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: "\"" + NSRegularExpression.escapedPattern(for: key) + "\"\\s*:\\s*(\"(?:[^\"\\\\]|\\\\.)*\")"),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)), let range = Range(match.range(at: 1), in: text) else { return nil }
-        let source = "{\"value\":" + text[range] + "}"
-        return (try? ProtocolJSON.object(Data(source.utf8)))?["value"] as? String
-    }
-    private func embeddedJSON(_ text: String, key: String, opening: UInt8, closing: UInt8) -> String? {
-        guard let marker = text.range(of: "\"" + key + "\"") else { return nil }
-        let bytes = Array(text[marker.upperBound...].utf8)
-        guard let start = bytes.firstIndex(of: opening) else { return nil }
-        var depth = 0, inString = false, escaped = false
-        for index in start..<bytes.count {
-            let byte = bytes[index]
-            if inString { if escaped { escaped = false } else if byte == 92 { escaped = true } else if byte == 34 { inString = false }; continue }
-            if byte == 34 { inString = true; continue }
-            if byte == opening { depth += 1 }; if byte == closing { depth -= 1; if depth == 0 { return String(decoding: bytes[start...index], as: UTF8.self) } }
-        }
-        return nil
     }
 }

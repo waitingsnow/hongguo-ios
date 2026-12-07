@@ -31,7 +31,7 @@ final class OpenEpisode {
     let stream: ProgressivePlayback
     /// The rendition the server offered for this episode, empty when unknown.
     let definition: String
-    private(set) lazy var item = AVPlayerItem(asset: stream.asset, automaticallyLoadedAssetKeys: ["duration", "tracks"])
+    private(set) lazy var item = makeItem()
 
     init(detail: DramaDetail, stream: ProgressivePlayback, definition: String = "") {
         self.detail = detail
@@ -40,7 +40,13 @@ final class OpenEpisode {
     }
 
     func renewItemForRevisit() {
-        item = AVPlayerItem(asset: stream.asset, automaticallyLoadedAssetKeys: ["duration", "tracks"])
+        item = makeItem()
+    }
+
+    private func makeItem() -> AVPlayerItem {
+        let item = AVPlayerItem(asset: stream.asset, automaticallyLoadedAssetKeys: ["duration", "tracks"])
+        item.audioTimePitchAlgorithm = .spectral
+        return item
     }
 
     deinit { stream.close() }

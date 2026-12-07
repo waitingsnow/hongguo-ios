@@ -36,7 +36,7 @@ struct AccountView: View {
         .alert("退出红果账号？", isPresented: $showLogout) {
             Button("退出", role: .destructive) { account.logout() }
             Button("取消", role: .cancel) { }
-        } message: { Text("将清理本机账号缓存，不会删除本机收藏与历史，也不会操作官方账号的数据。") }
+        } message: { Text("将清理本机登录态并停止云端同步，未登录时的记录会继续保留，不会操作官方账号的数据。") }
         .task { if account.hasCredentials && !account.authenticated { await account.verify() } }
         .onDisappear { webLogin.cancel() }
         .refreshable { if account.authenticated { await account.refresh() } else { await account.verify() } }
@@ -97,13 +97,13 @@ struct AccountView: View {
     }
 
     private var accountFootnote: some View {
-        Text("历史每次读取最近 50 部，历史与收藏各缓存最多 200 部，预约分类各读取 20 部，不代表完整云端备份。\n“同步此后观看进度”默认开启，只同步此后实际播放的集数和位置，换设备打开同一部剧会从最近一次观看处继续；本机旧历史不会上传。退出账号不会删除本机收藏与历史。")
+        Text("历史每次读取最近 50 部，历史与收藏各缓存最多 200 部，两个预约分类各最多读取 100 部。\n“同步此后观看进度”默认开启，只同步此后实际播放的集数和位置。本机旧历史不会上传。退出账号会保留本机收藏、历史及账号云端数据。")
             .font(.caption2).lineSpacing(3).foregroundStyle(model.appearance.muted)
     }
 
     private var accountMenu: some View {
         Menu {
-            Button("刷新账号片单", systemImage: "arrow.clockwise") { Task { await account.refresh() } }.disabled(account.busy)
+            Button("刷新账号数据", systemImage: "arrow.clockwise") { Task { await account.refresh() } }.disabled(account.busy)
             Toggle("同步此后观看进度", systemImage: "arrow.triangle.2.circlepath", isOn: $account.progressUploadsEnabled)
             Button("重新验证账号", systemImage: "checkmark.shield") { Task { await account.verify() } }.disabled(account.busy)
             Button("导入本人的登录态", systemImage: "key.horizontal") { showImport = true }.disabled(account.busy)
@@ -127,7 +127,7 @@ struct AccountView: View {
                     VStack(spacing: 8) {
                         Image("BrandLogo").resizable().scaledToFit().frame(width: 56, height: 56).accessibilityHidden(true)
                         Text("登录红果账号").font(.title3.bold()).foregroundStyle(model.appearance.ink)
-                        Text("查看账号收藏、历史与预约，本机记录单独保留").font(.footnote).foregroundStyle(model.appearance.muted)
+                        Text("登录后可同步收藏、观看历史、点赞与预约").font(.footnote).foregroundStyle(model.appearance.muted)
                         if account.busy { ProgressView().padding(.top, 4) }
                         if let message = account.message { Text(message).font(.footnote).foregroundStyle(model.appearance.muted).multilineTextAlignment(.center) }
                     }.frame(maxWidth: .infinity).padding(.vertical, 4)
@@ -149,7 +149,7 @@ struct AccountView: View {
                     Button("退出账号", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { showLogout = true }
                 }
             } footer: {
-                Text("官网会话与手机云账号分别验证，只有云账号连接后才能读取账号片单。本机收藏和历史始终独立保存。")
+                Text("官网会话与手机云账号分别验证，只有云账号连接后才能同步收藏与观看历史。")
             }
             }
             if !account.authenticated {
@@ -159,7 +159,7 @@ struct AccountView: View {
             Section {
                 Button("导入本人的登录态", systemImage: "key.horizontal") { showImport = true }.disabled(account.busy)
             } header: { Text("高级选项") } footer: {
-                Text("登录态仅加密保存在这台设备。退出账号不会删除本机收藏与历史，也不会操作官方账号的数据。")
+                Text("登录态仅加密保存在这台设备。退出账号仅清理本机登录态，不会操作官方账号的数据。")
             }
         }
     }
@@ -170,6 +170,7 @@ struct AccountPosterLists: View {
     /// 播放历史 shows this one list, without the section picker.
     var fixedSection: Int?
     @EnvironmentObject private var model: AppModel
+    @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var account = AccountService.shared
     @State private var selected: Int
     @State private var opening: PosterTarget?
@@ -181,14 +182,15 @@ struct AccountPosterLists: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if fixedSection == nil {
-                Picker("账户片单", selection: $selected) {
+                Picker("我的记录", selection: $selected) {
                     Text("历史").tag(1); Text("收藏").tag(0); Text("点赞").tag(3); Text("预约").tag(2)
                 }.pickerStyle(.segmented)
             }
             let section = fixedSection ?? selected
             if section == 0 {
-                if account.favorites.isEmpty { empty("暂无已读取的账户收藏") }
-                else { posterGrid(account.favorites.map { ($0, nil, nil, true) }) }
+                let favorites = model.visibleFavorites
+                if favorites.isEmpty { empty("暂无收藏的剧集") }
+                else { posterGrid(favorites.map { ($0.drama, $0.progressLabel, $0.episodeID.isEmpty ? nil : $0, true) }) }
             } else if section == 1 {
                 if account.history.isEmpty { empty("暂无已读取的账户历史") }
                 else { posterGrid(account.history.map { ($0.drama, "第 \($0.episodeIndex) 集 · \(Int($0.position) / 60):\(String(format: "%02d", Int($0.position) % 60))", $0, true) }) }
@@ -196,11 +198,28 @@ struct AccountPosterLists: View {
                 if account.likes.isEmpty { empty("暂无已读取的账户点赞") }
                 else { posterGrid(account.likes.map { ($0, nil, nil, true) }) }
             } else {
-                if account.reservations.isEmpty { empty("暂无已读取的账户预约") }
-                else { posterGrid(account.reservations.map { ($0.drama, $0.online ? "已上线" : reservationLabel($0), nil, $0.online) }) }
+                NavigationLink { NewDramaCalendarView() } label: {
+                    HStack {
+                        Label("查看新剧上新与预约排期", systemImage: "calendar")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(model.appearance.accent)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(model.appearance.muted)
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 12))
+                }.buttonStyle(.plain)
+                let sortedReservations = account.reservations.sorted { lhs, rhs in
+                    if lhs.online != rhs.online { return !lhs.online }
+                    let l = lhs.publishAt ?? 0, r = rhs.publishAt ?? 0
+                    if (l > 0) != (r > 0) { return l > 0 }
+                    return l < r
+                }
+                if sortedReservations.isEmpty { empty("暂无已读取的账户预约") }
+                else { posterGrid(sortedReservations.map { ($0.drama, $0.online ? "已上线" : reservationLabel($0), nil, $0.online) }) }
             }
         }
-        .navigationDestination(item: $opening) { DetailView(drama: $0.drama, resume: $0.resume) }
+        .navigationDestination(forItem: $opening) { DetailView(drama: $0.drama, resume: $0.resume) }
     }
     /// An upcoming reservation: the platform text, else its publish date, else that none is announced yet.
     private func reservationLabel(_ reservation: CloudReservation) -> String {
@@ -401,18 +420,27 @@ private struct AccountLoginMethods: View {
     @State private var method = LoginMethod.phone
     @State private var showVerification = false
     // Phone number and one-time code stay in view memory only.
+    @State private var countryCode = "86"
+    @State private var showRegionPicker = false
+    @State private var customCountryCode = ""
     @State private var phoneText = ""
     @State private var code = ""
     @State private var resending = false
     @State private var submitted = false
     @FocusState private var codeFocused: Bool
 
+    private static let phoneRegions: [(code: String, name: String)] = [
+        ("86", "中国大陆"), ("852", "中国香港"), ("853", "中国澳门"), ("886", "中国台湾"),
+        ("1", "美国 / 加拿大"), ("81", "日本"), ("82", "韩国"), ("65", "新加坡"),
+        ("60", "马来西亚"), ("44", "英国"), ("61", "澳大利亚"), ("49", "德国"),
+    ]
+
     var body: some View {
         Section {
             VStack(spacing: 16) {
                 Picker("登录方式", selection: $method) { ForEach(LoginMethod.allCases) { Text($0.rawValue).tag($0) } }
                     .pickerStyle(.segmented)
-                    .onChange(of: method) { _, value in
+                    .onChange(of: method) { value in
                         login.cancel(); code = ""
                         if value == .qr { login.startQR(onSuccess: completed) }
                     }
@@ -424,13 +452,14 @@ private struct AccountLoginMethods: View {
                 if let message = login.message { Text(message).font(.footnote).foregroundStyle(model.appearance.accent).frame(maxWidth: .infinity, alignment: .leading) }
             }.padding(.vertical, 6).buttonStyle(.plain)
         }.disabled(disabled)
-            .onChange(of: login.busy) { _, busy in if !busy { resending = false; submitted = false } }
+            .onChange(of: login.busy) { busy in if !busy { resending = false; submitted = false } }
     }
 
     /// Stays on the code step while a resend or verification is in flight.
     private var codeStep: Bool { login.phoneStep == .codeSent || (login.busy && (resending || submitted)) }
-    private var phone: String { WebLoginRules.phoneDigits(phoneText) }
-    private var phoneValid: Bool { WebLoginRules.validMainlandPhone(phone) }
+    private var phone: String { WebLoginRules.phoneDigits(phoneText, country: countryCode) }
+    private var phoneValid: Bool { WebLoginRules.validPhone(phone, country: countryCode) }
+    private var formattedPhoneForSend: String { countryCode == "86" ? phone : "+\(countryCode) \(phone)" }
 
     private func primary(_ title: String, enabled: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -463,36 +492,93 @@ private struct AccountLoginMethods: View {
         }
         fieldBackground {
             HStack(spacing: 10) {
-                Text("+86").foregroundStyle(model.appearance.muted)
+                Button { showRegionPicker = true } label: {
+                    HStack(spacing: 3) {
+                        Text("+\(countryCode)").font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.ink)
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold)).foregroundStyle(model.appearance.muted)
+                    }
+                    .padding(.vertical, 6)
+                }
+                .disabled(login.busy)
+                .accessibilityLabel("选择国家或地区区号")
+                .accessibilityIdentifier("account.phoneRegion")
                 TextField("手机号", text: $phoneText)
                     .keyboardType(.phonePad).textContentType(.telephoneNumber).disabled(login.busy)
                     // Rewrites only input that is not plain digits, such as an autofilled +86: rewriting on every key drops fast keystrokes.
-                    .onChange(of: phoneText) { _, value in let digits = WebLoginRules.phoneDigits(value); if digits != value { phoneText = digits } }
+                    .onChange(of: phoneText) { value in let digits = WebLoginRules.phoneDigits(value, country: countryCode); if digits != value { phoneText = digits } }
                 if !phone.isEmpty && !login.busy {
                     Button { phoneText = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(model.appearance.muted) }.accessibilityLabel("清空手机号")
                 }
             }
         }
-        if phone.count == 11 && !phoneValid { Text("请输入有效的中国大陆手机号").font(.footnote).foregroundStyle(model.appearance.accent).frame(maxWidth: .infinity, alignment: .leading) }
+        .sheet(isPresented: $showRegionPicker) { phoneRegionSheet }
+        if countryCode == "86" && phone.count == 11 && !phoneValid { Text("请输入有效的中国大陆手机号").font(.footnote).foregroundStyle(model.appearance.accent).frame(maxWidth: .infinity, alignment: .leading) }
+        else if countryCode != "86" && !phone.isEmpty && phone.count < 5 { Text("请输入 5—15 位手机号").font(.footnote).foregroundStyle(model.appearance.accent).frame(maxWidth: .infinity, alignment: .leading) }
         primary(login.busy ? "正在发送…" : login.smsRemaining > 0 ? "\(login.smsRemaining) 秒后可重新获取" : "获取验证码",
-                enabled: !login.busy && phoneValid && login.smsRemaining == 0) { login.sendSMS(phone) }
+                enabled: !login.busy && phoneValid && login.smsRemaining == 0) { login.sendSMS(formattedPhoneForSend) }
+    }
+
+    private var phoneRegionSheet: some View {
+        NavigationStack {
+            List {
+                Section("自定义区号") {
+                    HStack(spacing: 8) {
+                        Text("+").foregroundStyle(model.appearance.muted)
+                        TextField("1-4 位区号，如 852", text: $customCountryCode)
+                            .keyboardType(.numberPad)
+                            .onChange(of: customCountryCode) { value in
+                                let digits = String(value.filter { $0.isASCII && $0.isNumber }.prefix(4))
+                                if digits != value { customCountryCode = digits }
+                            }
+                        Button("使用") {
+                            guard !customCountryCode.isEmpty else { return }
+                            countryCode = customCountryCode
+                            phoneText = WebLoginRules.phoneDigits(phoneText, country: countryCode)
+                            showRegionPicker = false
+                        }
+                        .disabled(customCountryCode.isEmpty)
+                    }
+                }
+                Section("常用国家 / 地区") {
+                    ForEach(Self.phoneRegions, id: \.code) { region in
+                        Button {
+                            countryCode = region.code
+                            phoneText = WebLoginRules.phoneDigits(phoneText, country: region.code)
+                            showRegionPicker = false
+                        } label: {
+                            HStack {
+                                Text(region.name).foregroundStyle(model.appearance.ink)
+                                Spacer()
+                                Text("+\(region.code)").foregroundStyle(model.appearance.muted)
+                                if countryCode == region.code {
+                                    Image(systemName: "checkmark").foregroundStyle(model.appearance.accent)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("选择区号")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { showRegionPicker = false } } }
+        }
     }
 
     @ViewBuilder private var codeForm: some View {
         HStack {
-            Text("验证码已发送至 \(login.phoneMasked.isEmpty ? WebLoginRules.masked("+86 " + phone) : login.phoneMasked)").font(.footnote).foregroundStyle(model.appearance.muted)
+            Text("验证码已发送至 \(login.phoneMasked.isEmpty ? WebLoginRules.masked("+\(countryCode) " + phone) : login.phoneMasked)").font(.footnote).foregroundStyle(model.appearance.muted)
             Spacer()
             Button("更换手机号") { login.cancel(); code = "" }.font(.footnote).foregroundStyle(model.appearance.accent)
         }
         fieldBackground {
             TextField("短信验证码", text: $code).keyboardType(.numberPad).textContentType(.oneTimeCode).focused($codeFocused)
                 .font(.title3.monospacedDigit()).multilineTextAlignment(.center).disabled(login.busy)
-                .onChange(of: code) { _, value in let digits = String(value.filter(\.isNumber).prefix(8)); if digits != value { code = digits } }
+                .onChange(of: code) { value in let digits = String(value.filter(\.isNumber).prefix(8)); if digits != value { code = digits } }
         }.onAppear { codeFocused = true }
         primary(submitted ? "正在验证…" : "验证并登录", enabled: !login.busy && code.count >= 4) {
             submitted = true; login.verifySMS(code, onSuccess: completedPhone); code = ""
         }
-        Button { resending = true; code = ""; login.sendSMS(phone) } label: {
+        Button { resending = true; code = ""; login.sendSMS(formattedPhoneForSend) } label: {
             Text(resending ? "正在重新发送…" : login.smsRemaining > 0 ? "\(login.smsRemaining) 秒后可重新获取" : "没收到？重新获取")
                 .font(.footnote).foregroundStyle(login.smsRemaining > 0 || login.busy ? model.appearance.muted : model.appearance.accent)
                 .frame(minHeight: 36)

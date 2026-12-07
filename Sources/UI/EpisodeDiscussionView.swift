@@ -42,7 +42,7 @@ struct DiscussionControls: View {
     }
 }
 
-private enum EpisodeDanmakuSource: Equatable, EnvironmentKey {
+enum EpisodeDanmakuSource: Equatable, EnvironmentKey {
     case inactive, loading, native(total: Int?, minimum: Int), commentPreview
     static let defaultValue: Self = .inactive
 
@@ -141,6 +141,7 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
     @State private var seriesFavoriteCount: (seriesID: String, count: Int)?
     @State private var retry = 0
     @State private var timeline: EpisodeDanmakuWindow?
+    @State private var emojiPackReady = DanmakuEmojiPack.shared.isReady
 
     private enum Outcome {
         case preview(EpisodeCommentPreview)
@@ -207,9 +208,11 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
                                                 room: danmakuZone?.room ?? Self.unzonedRoom)
                     Group {
                         if case .native = danmakuSource, let timeline {
-                            TimedEpisodeDanmaku(items: timeline.items, player: player, style: style, laneCount: lanes)
+                            TimedEpisodeDanmaku(items: timeline.items, player: player, style: style, laneCount: lanes,
+                                               blockedWords: model.danmaku.blockedWords)
                         } else if danmakuSource == .commentPreview, let preview, preview.hasDisplayableComments {
-                            CommentDanmaku(comments: preview.items, player: player, style: style, laneCount: lanes)
+                            let visible = preview.items.filter { !DanmakuPrefs.isBlocked($0.text, words: model.danmaku.blockedWords) }
+                            CommentDanmaku(comments: visible, player: player, style: style, laneCount: lanes, emojiPackReady: emojiPackReady)
                         }
                     }.id(episode).padding(insets)
                 }
@@ -218,7 +221,11 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
         }
         .task(id: TimelineRequest(episode: foreground && !hideDanmaku ? episode : nil, player: player.map(ObjectIdentifier.init), enabled: enabled)) {
             guard foreground, !hideDanmaku, let episode, let player else { return }
+            if enabled { DanmakuEmojiPack.shared.prepareIfNeeded() }
             await followTimeline(for: episode, player: player, enabled: enabled)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: DanmakuEmojiPack.didUpdateNotification)) { _ in
+            emojiPackReady = DanmakuEmojiPack.shared.isReady
         }
         .task(id: request) {
             guard let target = request.episode else { return }
@@ -270,7 +277,17 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
                 }
                 .navigationTitle(episode.map { "第 \($0.number) 集评论" } ?? "本集评论")
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { presented = false } } }
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        if let episode {
+                            NavigationLink("全部评论") {
+                                EpisodeCommentsPanel(seriesID: episode.seriesID, episodeID: episode.episodeID,
+                                                     episodeNumber: episode.number, onClose: { presented = false })
+                            }
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) { Button("完成") { presented = false } }
+                }
                 .safeAreaInset(edge: .bottom) {
                     if danmakuSource.isAvailable(preview) {
                         VStack(alignment: .leading, spacing: 4) {
@@ -386,14 +403,16 @@ extension View {
 }
 
 struct CommentDanmaku: View {
-    let comments: [EpisodeComment]
+    let comments: [EpisodePreviewComment]
     let player: AVPlayer
     let style: DanmakuStyle
     let laneCount: Int
+    let emojiPackReady: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var body: some View {
         let labels = ForEach(comments) { comment in
-            Text(verbatim: String(comment.singleLineText.prefix(70)))
+            EpisodeCommentText.rendered(String(comment.singleLineText.prefix(70)), emojiPackReady: emojiPackReady,
+                                        iconSize: style.fontSize)
                 .font(.system(size: style.fontSize, weight: .semibold)).foregroundStyle(.white)
                 .fixedSize().danmakuEffect(style.effect)
                 .padding(2).tag(comment.id)

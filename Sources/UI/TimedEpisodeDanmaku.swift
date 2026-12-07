@@ -7,9 +7,12 @@ struct TimedEpisodeDanmaku: View {
     let player: AVPlayer
     let style: DanmakuStyle
     let laneCount: Int
+    let blockedWords: [String]
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
     @State private var timeline = TimedDanmakuTimeline()
+    @State private var textCache = DanmakuLabelCache()
 
     var body: some View {
         let font = UIFont.systemFont(ofSize: style.fontSize, weight: .semibold)
@@ -19,27 +22,22 @@ struct TimedEpisodeDanmaku: View {
                              speed: style.speed) { frame in
                 let labels = timeline.frame(
                     items: items, playback: frame, width: geometry.size.width,
-                    fontSize: style.fontSize, laneCount: max(1, laneCount), gap: style.gap, reduceMotion: reduceMotion
+                    fontSize: style.fontSize, laneCount: max(1, laneCount), gap: style.gap, reduceMotion: reduceMotion,
+                    blockedWords: blockedWords
                 ) { text in
-                    ceil((text as NSString).size(withAttributes: [.font: font]).width)
+                    textCache.image(text, style: style, scale: displayScale)?.size.width
+                        ?? ceil((text as NSString).size(withAttributes: [.font: font]).width)
                 }
+                let images = labels.map { textCache.image($0.text, style: style, scale: displayScale) }
                 Canvas { context, _ in
-                    switch style.effect {
-                    case DanmakuPrefs.effectStroke:
-                        for offset in DanmakuStyle.outlineOffsets {
-                            context.addFilter(.shadow(color: .black, radius: 0, x: offset.width, y: offset.height))
+                    for (label, image) in zip(labels, images) {
+                        let origin = CGPoint(x: label.x, y: CGFloat(label.lane) * style.laneHeight)
+                        if let image {
+                            context.draw(Image(uiImage: image), at: origin, anchor: .topLeading)
+                        } else {
+                            let text = Text(verbatim: DanmakuEmoji.display(label.text)).font(.system(size: font.pointSize, weight: .semibold)).foregroundStyle(.white)
+                            context.draw(text, at: origin, anchor: .topLeading)
                         }
-                    case DanmakuPrefs.effectShadow:
-                        context.addFilter(.shadow(color: .black, radius: 1.5, y: 1))
-                    default:
-                        break
-                    }
-                    for label in labels {
-                        let text = Text(verbatim: label.text)
-                            .font(.system(size: font.pointSize, weight: .semibold))
-                            .foregroundStyle(.white)
-                        context.draw(text, at: CGPoint(x: label.x, y: CGFloat(label.lane) * style.laneHeight + 2),
-                                     anchor: .topLeading)
                     }
                 }
                 .opacity(style.opacity)
@@ -49,6 +47,35 @@ struct TimedEpisodeDanmaku: View {
         .clipped()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+}
+
+@MainActor
+private final class DanmakuLabelCache {
+    private let images = NSCache<NSString, UIImage>()
+    private var configuration = (CGFloat.zero, 0, CGFloat.zero, false)
+
+    init() {
+        images.countLimit = 128
+        images.totalCostLimit = 16 * 1024 * 1024
+    }
+
+    func image(_ text: String, style: DanmakuStyle, scale: CGFloat) -> UIImage? {
+        let ready = DanmakuEmojiPack.shared.isReady
+        let current = (style.fontSize, style.effect, scale, ready)
+        if current != configuration {
+            images.removeAllObjects()
+            configuration = current
+        }
+        if let cached = images.object(forKey: text as NSString) { return cached }
+        let label = EpisodeCommentText.rendered(text, emojiPackReady: ready, iconSize: style.fontSize)
+            .font(.system(size: style.fontSize, weight: .semibold)).foregroundStyle(.white)
+            .fixedSize().danmakuEffect(style.effect).padding(2)
+        let renderer = ImageRenderer(content: label)
+        renderer.scale = scale
+        guard let image = renderer.uiImage, let pixels = image.cgImage else { return nil }
+        images.setObject(image, forKey: text as NSString, cost: pixels.bytesPerRow * pixels.height)
+        return image
     }
 }
 
@@ -224,6 +251,7 @@ final class TimedDanmakuTimeline {
     }
 
     private struct Entry {
+        let sourceText: String
         let text: String
         let lane: Int
         let width: CGFloat
@@ -244,6 +272,7 @@ final class TimedDanmakuTimeline {
     private var lastFontSize: CGFloat?
     private var lastLaneCount: Int?
     private var lastReduceMotion: Bool?
+    private var lastBlockedWords: [String] = []
 
     private func reset(at mediaTime: Double, distance: CGFloat, laneCount: Int) {
         entries.removeAll(keepingCapacity: true)
@@ -253,7 +282,7 @@ final class TimedDanmakuTimeline {
 
     func frame(items: [EpisodeDanmaku], playback: DanmakuPlaybackClock.Frame,
                width: CGFloat, fontSize: CGFloat, laneCount: Int = TimedDanmakuTimeline.defaultLaneCount,
-               gap: CGFloat = TimedDanmakuTimeline.defaultGap, reduceMotion: Bool,
+               gap: CGFloat = TimedDanmakuTimeline.defaultGap, reduceMotion: Bool, blockedWords: [String] = [],
                measure: (String) -> CGFloat) -> [Label] {
         guard let mediaTime = playback.mediaTime else { return [] }
         distance = CGFloat(playback.elapsed) * Self.pointsPerSecond
@@ -268,6 +297,10 @@ final class TimedDanmakuTimeline {
             lastLaneCount = laneCount
         }
 
+        if blockedWords != lastBlockedWords {
+            entries.removeAll { DanmakuPrefs.isBlocked($0.sourceText, words: blockedWords) }
+            lastBlockedWords = blockedWords
+        }
         entries.removeAll { entry in
             let lifetime = reduceMotion ? Self.staticDistance : width + entry.width
             return distance - entry.startDistance >= lifetime
@@ -302,9 +335,9 @@ final class TimedDanmakuTimeline {
             guard Double(item.offsetMs) / 1_000 <= end,
                   let lane = laneAvailableAt.prefix(lanes).firstIndex(where: { $0 <= distance }) else { break }
             let text = String(item.text.prefix(70).split(whereSeparator: \.isWhitespace).joined(separator: " "))
-            guard !text.isEmpty else { continue }
+            guard !text.isEmpty, !DanmakuPrefs.isBlocked(item.text, words: lastBlockedWords) else { continue }
             let width = reduceMotion ? 0 : measure(text)
-            entries.append(Entry(text: text, lane: lane, width: width, startDistance: distance))
+            entries.append(Entry(sourceText: item.text, text: text, lane: lane, width: width, startDistance: distance))
             laneAvailableAt[lane] = distance + (reduceMotion ? Self.staticDistance : width + gap)
         }
     }

@@ -44,6 +44,7 @@ import Openhongguo
         try checkPlaybackRegistration()
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let resources = root.appendingPathComponent("Sources/Networking")
+        try await checkCatalogue(resources: resources)
         let fixtures = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("Tests/Fixtures/SigningOracle.json"))) as! [[String: Any]]
         for fixture in fixtures {
             let timestamp = (fixture["timestamp"] as! NSNumber).int64Value
@@ -70,6 +71,7 @@ import Openhongguo
         }
         let signer = ProtocolSigner(resourceDirectory: resources)
         try await checkDanmakuLogic(signer: signer)
+        try checkEpisodeComments()
         let precise = try ProtocolJSON.object(Data(#"{"id":18446744073709551615,"larger":123456789012345678901234567890,"text":"12345678901234567890","fraction":1234567890123456.5,"exponent":1234567890123456e2}"#.utf8))
         precondition(precise["id"] as? String == "18446744073709551615")
         precondition(precise["larger"] as? String == "123456789012345678901234567890")
@@ -353,7 +355,10 @@ import Openhongguo
         precondition(value(signedQuery0, "device_id") == registered.deviceID && value(signedQuery0, "iid") == registered.installID)
         precondition(value(signedQuery0, "version_code") == "74332" && value(signedQuery0, "version_name") == "7.4.3.32" && value(signedQuery0, "pv_player") == "74332")
         precondition(signedQuery0.filter { $0.name == "_rticket" }.count == 1 && signs.values[0].2["version_name"] == "7.4.3.32")
-        precondition(signedRequests[0].value(forHTTPHeaderField: "User-Agent")!.hasPrefix("com.phoenix.read/74332"))
+        precondition(signedRequests[0].value(forHTTPHeaderField: "User-Agent") == PlaybackRequestProfile.mobileUserAgent)
+        for (key, expected) in PlaybackRequestProfile.parameters {
+            precondition(value(signedQuery0, key) == expected && signs.values[0].2[key] == expected, "Feed/signature profile mismatch: \(key)")
+        }
         precondition(signedRequests[0].value(forHTTPHeaderField: "Cookie") == registered.appDeviceCookie)
         // The cell continuation uses the server cursor and filter_ids.
         var continued = entry.cursor; continued.filterIDs = ["7600000000000000101"]
@@ -532,7 +537,7 @@ import Openhongguo
         let playbackQuery = DramaAPI.playbackQuery(playbackDevice)
         precondition(Dictionary(uniqueKeysWithValues: playbackQuery.map { ($0[0], $0[1]) }) == playbackDevice, "playback query carries every device field")
         precondition(playbackQuery.first == ["iid","9999999999999999998"] && playbackQuery[1] == ["device_id","9999999999999999999"])
-        precondition(playbackDevice["version_name"] == "7.3.9.32" && playbackDevice["version_code"] == "73932" && playbackDevice["pv_player"] == "73932")
+        precondition(playbackDevice["version_name"] == "7.4.3.32" && playbackDevice["version_code"] == "74332" && playbackDevice["pv_player"] == "74332")
         let tabQuery = DramaAPI.tabVideoQuery(episodeID: "7600000000000000001").map { URLQueryItem(name: $0[0], value: $0[1]) }
         for (name, expected) in [("video_id","7600000000000000001"),("video_id_type","0"),("device_level","1"),("need_all_video_definition","1"),
                                  ("need_mp4_align","0"),("use_os_player","0"),("video_platform","1024"),("source","0"),("from_video_id","")] {
@@ -619,6 +624,9 @@ import Openhongguo
         let releaseNow = Date(timeIntervalSince1970: 1_794_300_000) // 2026-11-10 Beijing
         precondition(releaseLabel(" 预计11月21日上线 ", publishAtMs: 0, now: releaseNow) == "预计11月21日上线")
         precondition(releaseLabel("", publishAtMs: 1_795_190_400_000, now: releaseNow) == "预计11月21日上线")
+        precondition(releaseLabel("", publishAtMs: 1_795_190_400_000 + (10 * 3600 + 30 * 60) * 1000, now: releaseNow) == "预计11月21日 10:30上线")
+        precondition(releaseDateHeading("", publishAtMs: 1_795_190_400_000, now: releaseNow) == "11天后 · 11月21日")
+        precondition(releaseDateHeading("", publishAtMs: 0, now: releaseNow) == "上线时间待公布")
         precondition(releaseLabel("", publishAtMs: 1_798_819_200_000, now: releaseNow) == "预计2027年1月2日上线")
         precondition(releaseLabel("  ", publishAtMs: 0, now: releaseNow).isEmpty)
         precondition(DramaAPI.publishMilliseconds(1_795_190_400) == 1_795_190_400_000 && DramaAPI.publishMilliseconds("1795190400000") == 1_795_190_400_000
@@ -719,8 +727,8 @@ import Openhongguo
         let singleQuery = DramaAPI.singleQuery(routeIdentity, nowMs: 1700000000123)
         precondition(singleQuery.hasPrefix("_rticket=1700000000123&ac=wifi&aid=8662&"), singleQuery)
         precondition(singleQuery.contains("&device_id=7777777777777777&") && singleQuery.contains("&iid=8888888888888888&")
-            && singleQuery.contains("&resolution=1280*2772&") && singleQuery.hasSuffix("&version_code=73532&version_name=7.3.5.32"))
-        precondition(!singleQuery.contains("pv_player") && !singleQuery.contains("cdid") && !singleQuery.contains("host_abi"))
+            && singleQuery.contains("&resolution=1920*1080&") && singleQuery.hasSuffix("&version_code=74332&version_name=7.4.3.32"))
+        precondition(singleQuery.contains("pv_player=74332") && singleQuery.contains("cdid=") && singleQuery.contains("host_abi="))
         let singleModelJSON = "{\"video_id\":\"v1\",\"video_list\":[]}"
         for value in [try ProtocolJSON.object(Data(singleModelJSON.utf8)), singleModelJSON, Data(singleModelJSON.utf8).base64EncodedString()] as [Any] {
             let reply = try ProtocolJSON.data(["code":0, "data":["video_model":value]])
@@ -970,4 +978,72 @@ import Openhongguo
             precondition(recovered == preview && recovered.hasDisplayableComments)
         }
     }
+}
+
+// Intercept every request so a retired website fallback also fails this offline check.
+private final class CatalogueFixture: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var paths: [String] = []
+    static var requests: [String] { lock.withLock { paths } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let number = Self.lock.withLock { Self.paths.append(url.path); return Self.paths.count }
+        let body: String
+        switch number {
+        case 1: body = #"{"code":0,"data":{}}"#
+        case 2:
+            body = #"{"code":0,"data":{"123":{"video_data":{"series_title":"测试剧","series_intro":"简介","episode_cnt":2,"video_list":[{"vid":18446744073709551615,"vid_index":2},{"vid":"1234","vid_index":1}]}}}}"#
+        case 3: body = #"{"code":110001}"#
+        case 4: body = #"{"code":0,"search_tabs":[{"data":[],"has_more":false}]}"#
+        case 5...7: body = #"{"code":0,"data":{}}"#
+        case 8:
+            body = #"{"code":0,"data":{"123":{"video_data":{"followed_cnt":0,"hot_score":84800000,"series_sub_title_list":["红果热度值8480万"],"video_list":[{"vid":"1234","vid_index":1}]}}}}"#
+        case 9:
+            body = #"{"code":0,"search_tabs":[{"data":[{"subscribe_items":[{"item_id":"456","sub_info":"预计1月2日上线","schedule_publish_time":1798819200}]}]}]}"#
+        default: fatalError("Unexpected catalogue request")
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+private func checkCatalogue(resources: URL) async throws {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [CatalogueFixture.self]
+    let api = DramaAPI(resourceDirectory: resources, configuration: configuration)
+    func drama(_ id: String) -> Drama { Drama(id: id, title: "", coverURL: "", summary: "", episodeCount: 0) }
+    let result = try await api.detail(drama: drama("123"))
+    precondition(result.drama.title == "测试剧" && result.drama.summary == "简介" && result.drama.episodeCount == 2)
+    precondition(result.episodes.map(\.id) == ["1234", "18446744073709551615"])
+    precondition(result.favoriteCount == nil)
+    _ = try await api.detail(drama: drama("123")) // Successful response is cached.
+    do {
+        _ = try await api.detail(drama: drama("456"))
+        fatalError("Expected a service refusal")
+    } catch let error as HGError {
+        precondition(error.localizedDescription.contains("限制访问"))
+    }
+    let empty = try await api.search(query: "无匹配", offset: 0)
+    precondition(empty.dramas.isEmpty && !empty.hasMore)
+    do {
+        _ = try await api.detail(drama: drama("789"))
+        fatalError("An empty catalogue must not become a successful detail")
+    } catch let error as HGError {
+        precondition(error.localizedDescription.contains("分集列表"))
+    }
+    let fresh = try await api.detail(drama: drama("123"), forceRefresh: true)
+    precondition(fresh.favoriteCount == 0 && fresh.favorites == 0 && fresh.hotScore == 84_800_000 && fresh.heatText == "红果热度值8480万")
+    let schedule = try await api.upcomingReleaseSchedule(id: "456", title: "待上线剧")
+    let label = try await api.upcomingRelease(id: "456", title: "待上线剧")
+    precondition(schedule?.publishAtMs == 1_798_819_200_000 && label == "预计1月2日上线")
+    let detail = "/novel/player/multi_video_detail/v1"
+    let search = "/reading/bookapi/search/tab/v"
+    precondition(CatalogueFixture.requests == [detail, detail, detail, search, detail, detail, detail, detail, search])
+    print("PASS catalogue detail retry, force refresh, optional counts, refusal, empty search and release schedule cache")
 }

@@ -109,7 +109,11 @@ struct HomeView: View {
 
     private var feedSelector: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 9) { ForEach(feeds, id: \.0) { value, name in ChoiceChip(title: name, selected: feed == value) { feed = value } } }
+            HStack(spacing: 9) {
+                ForEach(feeds, id: \.0) { value, name in
+                    ChoiceChip(title: name, selected: feed == value) { feed = value }.id(value)
+                }
+            }
         }
     }
 
@@ -226,6 +230,13 @@ struct HomeView: View {
 
 /// 沉浸暗场首页：一屏一部，上下滑动切换（对齐 Android ImmersiveHome）。
 private struct ImmersiveFeed: View {
+    private struct PreviewDiscussion {
+        var id = UUID()
+        let drama: Drama
+        var episode: Episode?
+        var error: String?
+    }
+
     @ObservedObject var loader: CatalogLoader
     @Binding var feed: String
     let feeds: [(String, String)]
@@ -235,12 +246,11 @@ private struct ImmersiveFeed: View {
     /// Back to the card layout, for themes whose home is not this feed.
     var exit: (() -> Void)? = nil
     @EnvironmentObject private var model: AppModel
-    @EnvironmentObject private var library: LibraryStore
     @State private var current: String?
     @State private var direction = 1
     @State private var detailDrama: Drama?
     @State private var playbackRequest: PlaybackRequest?
-    @State private var commentsVisible = false
+    @State private var discussion: PreviewDiscussion?
     @AppStorage(PortraitVideoPosition.key) private var portraitVideoPosition: PortraitVideoPosition = .center
     @StateObject private var preview = FeedPreview()
     @State private var visible = false
@@ -252,64 +262,61 @@ private struct ImmersiveFeed: View {
             let canvas = CGSize(width: outer.size.width + insets.leading + insets.trailing,
                                 height: outer.size.height + insets.top + insets.bottom)
             let layout = PlaybackPictureLayout(canvas: canvas, insets: insets, position: portraitVideoPosition, context: .feed)
+            let drawerHeight = discussion == nil ? 0 : EpisodeCommentsPanel.height(in: outer.size.height)
+            let videoHeight = discussion == nil ? canvas.height : max(0, canvas.height - drawerHeight - insets.bottom)
             ZStack(alignment: .top) {
                 Color.black
-                ScrollView(.vertical) {
-                    LazyVStack(spacing: 0) {
-                        if loader.dramas.isEmpty {
-                            placeholder.frame(width: outer.size.width, height: outer.size.height + insets.top + insets.bottom)
-                        } else {
-                            ForEach(Array(loader.dramas.enumerated()), id: \.element.id) { index, drama in
-                                ImmersivePage(drama: drama, index: index, layout: layout, preview: preview,
-                                              openDetails: { detailDrama = drama }, openComments: { commentsVisible = true },
-                                              presentPlayback: presentPlayback,
-                                              retryPreview: { if preview.dramaID == drama.id { syncPreview() } })
-                                    .frame(width: canvas.width, height: canvas.height)
-                                    .id(drama.id)
+                VStack(spacing: 0) {
+                    pages(layout: layout, videoHeight: videoHeight)
+                        .frame(width: canvas.width, height: canvas.height)
+                        .frame(height: videoHeight, alignment: .top)
+                        .clipped()
+                        .allowsHitTesting(discussion == nil)
+                        .accessibilityHidden(discussion != nil)
+                        .overlay {
+                            if discussion != nil {
+                                Color.clear.accessibilityElement(children: .ignore)
+                                    .accessibilityLabel("试播画面")
+                                    .accessibilityAddTraits(.isImage)
+                                    .accessibilityIdentifier("immersive.commentVideo")
                             }
                         }
-                    }
-                    .scrollTargetLayout()
-                    .background {
-                        FeedNavigationSwipe(canNavigate: canNavigate) { direction in
-                            guard canNavigate(direction) else { return }
-                            if direction == .left { detailDrama = loader.dramas[index] }
-                            else { exit?() }
+                    if let discussion {
+                        VStack(spacing: 0) {
+                            commentsDrawer(discussion)
+                                .frame(height: drawerHeight)
+                                .padding(.leading, insets.leading)
+                                .padding(.trailing, insets.trailing)
+                            EpisodeCommentsPanel.footerBackground.frame(height: insets.bottom)
+                        }
+                        .background(EpisodeCommentsPanel.footerBackground)
+                        .transition(.move(edge: .bottom))
+                        .task(id: feedActive ? discussion.id : nil) {
+                            if feedActive { await loadCommentsEpisode(discussion) }
                         }
                     }
                 }
-                .scrollTargetBehavior(.paging)
-                .scrollBounceBehavior(.always, axes: .vertical)
-                .scrollIndicators(.hidden)
-                // Anchored at the top so folding or unfolding iPhone Duo keeps the current page whole after the resize.
-                .scrollPosition(id: $current, anchor: .top)
-                .feedScrollActivity { moving in
-                    preview.setScrolling(moving)
-                    if !moving { syncPreview(); if preview.ended { continueAfterPreview() } }
+                if discussion == nil {
+                    if isLast, let banner, loader.refreshError == nil {
+                        endBanner(banner).padding(.top, insets.top + 64)
+                    }
+                    VStack(spacing: 4) {
+                        topBar
+                        CatalogRefreshError(message: loader.refreshError, overVideo: true)
+                    }
+                    .padding(.top, insets.top).padding(.leading, insets.leading).padding(.trailing, insets.trailing)
+                    .opacity(preview.holding ? 0.14 : 1)
+                    .animation(.easeOut(duration: 0.2), value: preview.holding)
                 }
-                .refreshable { await refresh() }
-                .ignoresSafeArea()
-                .accessibilityIdentifier("immersive_feed")
-                if isLast, let banner, loader.refreshError == nil { endBanner(banner).padding(.top, insets.top + 64) }
-                // Side insets too: the iPhone Duo cover screen puts the status bar and camera along the trailing edge.
-                VStack(spacing: 4) {
-                    topBar
-                    CatalogRefreshError(message: loader.refreshError, overVideo: true)
-                }.padding(.top, insets.top).padding(.leading, insets.leading).padding(.trailing, insets.trailing)
-            }.ignoresSafeArea()
-            .episodeDiscussion(preview.detail.flatMap { detail in
-                detail.episodes.first.map { DiscussionEpisode(seriesID: detail.drama.id, episodeID: $0.id, number: $0.index, detailFavoriteCount: detail.favoriteCount) }
-            }, player: preview.player,
-               foreground: visible && scenePhase == .active && model.playback == nil && detailDrama == nil,
-               hideDanmaku: preview.isScrolling || (current != nil && preview.dramaID != current),
-               danmakuInsets: layout.danmakuInsets(around: layout.portraitWideFrame(for: preview.videoSize)),
-               presented: $commentsVisible)
+            }.ignoresSafeArea(.container)
         }
+        .toolbar(discussion == nil ? .automatic : .hidden, for: .tabBar)
         .navigationDestination(item: $detailDrama) { DetailView(drama: $0) }
         .playbackDestination($playbackRequest)
-        .onChange(of: commentsVisible) { _, shown in if !shown && preview.ended { continueAfterPreview() } }
+        .onChange(of: discussion == nil) { _, closed in if closed && preview.ended { continueAfterPreview() } }
         .onChange(of: current) { old, id in
             guard let id else { return }
+            if let discussion, discussion.drama.id != id { closeComments() }
             if let old, let before = loader.dramas.firstIndex(where: { $0.id == old }),
                let after = loader.dramas.firstIndex(where: { $0.id == id }) { direction = after < before ? -1 : 1 }
             loader.anchorID = id
@@ -317,23 +324,154 @@ private struct ImmersiveFeed: View {
         }
         // Not swiping on: when episode 1 ends, the drama continues with episode 2 in the full player.
         .onChange(of: preview.ended) { _, ended in if ended { continueAfterPreview() } }
-        .onChange(of: loader.dramas.first?.id) { _, id in direction = 1; current = id; syncPreview() }
+        .onChange(of: loader.dramas.first?.id) { _, id in
+            closeComments()
+            direction = 1; current = id; syncPreview()
+        }
+        .onChange(of: feed) { _, _ in closeComments() }
         .onChange(of: loader.dramas.count) { _, _ in syncPreview() }
         .onChange(of: model.speed) { _, _ in syncPreview() }
         .onChange(of: model.quality) { _, _ in syncPreview() }
         // Only the visible, foreground feed plays: pushing a page, switching tab, opening the full player or
         // backgrounding releases the preview, and coming back starts the current page again.
         .onAppear { loader.setCoverPrefetchEnabled(false); visible = true; model.feedOnScreen = true; syncPreview() }
-        .onDisappear { visible = false; model.feedOnScreen = false; model.refreshSystemAppearance(); preview.stop() }
+        .onDisappear {
+            visible = false; discussion = nil; model.feedOnScreen = false
+            model.refreshSystemAppearance(); preview.stop()
+        }
         .onChange(of: model.playback == nil) { _, _ in syncPreview() }
         .onChange(of: detailDrama?.id) { _, _ in syncPreview() }
         .onChange(of: playbackRequest == nil) { _, _ in syncPreview() }
         .onChange(of: scenePhase) { _, _ in syncPreview() }
     }
 
+    private func pages(layout: PlaybackPictureLayout, videoHeight: CGFloat) -> some View {
+        ScrollView(.vertical) {
+            LazyVStack(spacing: 0) {
+                if loader.dramas.isEmpty {
+                    placeholder.frame(width: layout.canvas.width, height: layout.canvas.height)
+                } else {
+                    ForEach(Array(loader.dramas.enumerated()), id: \.element.id) { index, drama in
+                        page(drama, index: index, layout: layout, videoHeight: videoHeight)
+                            .id(drama.id)
+                    }
+                }
+            }
+            .scrollTargetLayout()
+            .background {
+                FeedNavigationSwipe(canNavigate: canNavigate) { direction in
+                    guard canNavigate(direction) else { return }
+                    if direction == .left { detailDrama = loader.dramas[index] }
+                    else { exit?() }
+                }
+            }
+        }
+        .scrollTargetBehavior(.paging)
+        .scrollBounceBehavior(.always, axes: .vertical)
+        .scrollIndicators(.hidden)
+        .scrollPosition(id: $current, anchor: .top)
+        .scrollDisabled(discussion != nil)
+        .feedScrollActivity { moving in
+            preview.setScrolling(moving)
+            if !moving { syncPreview(); if preview.ended { continueAfterPreview() } }
+        }
+        .refreshable { await refresh() }
+        .accessibilityIdentifier("immersive_feed")
+        .episodeDiscussion(discussionEpisode, player: preview.player, foreground: feedActive,
+                           hideDanmaku: discussion != nil || preview.isScrolling || (current != nil && preview.dramaID != current),
+                           danmakuZone: layout.danmakuZone(around: layout.portraitWideFrame(for: preview.videoSize)),
+                           presented: .constant(false))
+    }
+
+    private func page(_ drama: Drama, index: Int, layout: PlaybackPictureLayout, videoHeight: CGFloat) -> some View {
+        let commentsOpen = discussion?.drama.id == drama.id
+        let topInset = commentsOpen ? layout.insets.top : 0
+        let pictureHeight = commentsOpen ? max(0, videoHeight - topInset) : layout.canvas.height
+        let pictureLayout = commentsOpen
+            ? PlaybackPictureLayout(canvas: CGSize(width: layout.canvas.width, height: pictureHeight),
+                                    insets: EdgeInsets(), position: .center, context: .feed)
+            : layout
+        return ImmersivePage(drama: drama, index: index, layout: pictureLayout, preview: preview,
+                             selected: self.index == index, commentsOpen: commentsOpen,
+                             openDetails: { detailDrama = drama }, openComments: { showComments(drama) },
+                             presentPlayback: presentPlayback, openPlayback: { openFullPlayback(drama) },
+                             retryPreview: { if preview.dramaID == drama.id { syncPreview() } })
+            .frame(width: layout.canvas.width, height: pictureHeight)
+            .clipped()
+            .padding(.top, topInset)
+            .frame(width: layout.canvas.width, height: layout.canvas.height, alignment: .top)
+    }
+
+    private var discussionEpisode: DiscussionEpisode? {
+        guard let detail = preview.detail, isCurrent(detail.drama), let episode = detail.episodes.first else { return nil }
+        return DiscussionEpisode(seriesID: detail.drama.id, episodeID: episode.id, number: episode.index,
+                                 detailFavoriteCount: detail.favoriteCount)
+    }
+
+    private func showComments(_ drama: Drama) {
+        guard discussion == nil, !preview.isScrolling, isCurrent(drama) else { return }
+        preview.endHold()
+        let episode = preview.dramaID == drama.id ? preview.detail?.episodes.first : nil
+        withAnimation(.easeInOut(duration: 0.25)) {
+            discussion = PreviewDiscussion(drama: drama, episode: episode)
+        }
+    }
+
+    private func closeComments() {
+        guard discussion != nil else { return }
+        withAnimation(.easeInOut(duration: 0.25)) { discussion = nil }
+    }
+
+    private func isCurrent(_ drama: Drama) -> Bool {
+        feedActive && loader.dramas.indices.contains(index) && loader.dramas[index].id == drama.id
+    }
+
+    private func loadCommentsEpisode(_ request: PreviewDiscussion) async {
+        guard request.episode == nil, isCurrent(request.drama) else { return }
+        do {
+            let detail = try await DramaDetails.load(request.drama)
+            try Task.checkCancellation()
+            guard discussion?.id == request.id, isCurrent(request.drama) else { return }
+            guard detail.drama.id == request.drama.id, let first = detail.episodes.first else {
+                throw HGError.message("暂时没有可查看评论的试播分集。")
+            }
+            discussion?.episode = first
+        } catch {
+            guard !Task.isCancelled, discussion?.id == request.id, isCurrent(request.drama) else { return }
+            discussion?.error = friendlyError(error)
+        }
+    }
+
+    @ViewBuilder private func commentsDrawer(_ request: PreviewDiscussion) -> some View {
+        if let episode = request.episode {
+            EpisodeCommentsPanel(seriesID: request.drama.id, episodeID: episode.id, episodeNumber: episode.index,
+                                 onClose: closeComments)
+        } else {
+            EpisodeCommentsDrawer(canRefresh: request.error != nil, onRefresh: retryCommentsEpisode, onClose: closeComments) {
+                Group {
+                    if let error = request.error {
+                        EpisodeCommentsLoadFailure(message: error, onRetry: retryCommentsEpisode)
+                    } else {
+                        ProgressView("正在获取试播分集…")
+                    }
+                }
+                .padding(.horizontal, 16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private func retryCommentsEpisode() {
+        discussion?.error = nil
+        discussion?.id = UUID()
+    }
+
+    private var feedActive: Bool {
+        visible && scenePhase == .active && model.playback == nil && playbackRequest == nil && detailDrama == nil
+    }
+
     private func syncPreview() {
-        guard visible, detailDrama == nil, playbackRequest == nil, scenePhase == .active, model.playback == nil,
-              loader.dramas.indices.contains(index) else { preview.stop(); return }
+        guard feedActive, loader.dramas.indices.contains(index) else { preview.stop(); return }
         let index = self.index
         let neighbors = [direction, direction * 2, -direction].compactMap { step in
             loader.dramas.indices.contains(index + step) ? loader.dramas[index + step] : nil
@@ -345,7 +483,7 @@ private struct ImmersiveFeed: View {
     }
 
     private func continueAfterPreview() {
-        guard visible, !commentsVisible, detailDrama == nil, playbackRequest == nil, model.playback == nil, model.autoNext,
+        guard feedActive, discussion == nil, model.autoNext,
               !preview.isScrolling, loader.dramas.indices.contains(index),
               let detail = preview.detail, loader.dramas[index].id == detail.drama.id else { return }
         if detail.episodes.count > 1 {
@@ -356,15 +494,20 @@ private struct ImmersiveFeed: View {
     }
 
     private func presentPlayback(_ request: PlaybackRequest) {
-        guard visible, detailDrama == nil, playbackRequest == nil else { return }
+        guard feedActive, discussion == nil else { return }
         playbackRequest = request
+    }
+
+    private func openFullPlayback(_ drama: Drama) {
+        guard isCurrent(drama), discussion == nil else { return }
+        model.openPlayback(drama, canPresent: { isCurrent(drama) && discussion == nil }, present: presentPlayback)
     }
 
     private var index: Int { current.flatMap { id in loader.dramas.firstIndex { $0.id == id } } ?? 0 }
     private var isLast: Bool { index >= loader.dramas.count - 1 }
 
     private func canNavigate(_ direction: HorizontalSwipeDirection) -> Bool {
-        visible && scenePhase == .active && model.playback == nil && playbackRequest == nil && detailDrama == nil && !commentsVisible
+        feedActive && discussion == nil
             && !preview.holding && (direction == .left ? loader.dramas.indices.contains(index) : exit != nil)
     }
 
@@ -490,12 +633,17 @@ private struct ImmersivePage: View {
     let index: Int
     let layout: PlaybackPictureLayout
     @ObservedObject var preview: FeedPreview
+    let selected: Bool
+    let commentsOpen: Bool
     let openDetails: () -> Void
     let openComments: () -> Void
     let presentPlayback: (PlaybackRequest) -> Void
+    let openPlayback: () -> Void
     let retryPreview: () -> Void
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
+    @ObservedObject private var account = AccountService.shared
+    @State private var summaryExpanded = false
     private var insets: EdgeInsets { layout.insets }
     private var roomy: Bool { layout.canvas.height >= 640 }
 
@@ -510,6 +658,11 @@ private struct ImmersivePage: View {
             Color.black.task(id: PlaybackTarget(drama, quality: model.quality).key) {
                 await preview.restoreFirstFrame(for: drama, quality: model.quality)
             }
+            if frame == nil && !(active && preview.rendered) {
+                RemoteImage(address: drama.coverURL) {
+                    LinearGradient(colors: [Color(hex: 0x3A2A26), Color(hex: 0x141416)], startPoint: .top, endPoint: .bottom)
+                }.allowsHitTesting(false).accessibilityHidden(true)
+            }
             if let frame {
                 VideoFrameView(image: frame).playbackPictureFrame(layout.frame(for: frame.size))
             }
@@ -518,56 +671,105 @@ private struct ImmersivePage: View {
                     .playbackPictureFrame(layout.frame(for: videoSize))
                     .opacity(preview.rendered ? 1 : 0)
             }
-            if active && preview.failed {
-                FeedGestureView(tap: retryPreview).overlay {
-                    Label("重试播放", systemImage: "arrow.clockwise").foregroundStyle(.white)
-                        .position(pictureCenter)
-                        .allowsHitTesting(false).accessibilityHidden(true)
-                }
-            } else if active, let player = preview.player {
-                FeedGestureView(preview: preview, player: player, picture: picture, statusTopInset: insets.top + 64,
-                                statusTrailingInset: insets.trailing + 20, restoredSpeed: String(format: "%g×", model.speed))
-                    .id(ObjectIdentifier(player))
-            }
-            if active && preview.paused && !preview.ended {
-                Image(systemName: "play.fill").font(.system(size: 54)).foregroundStyle(.white.opacity(0.8))
-                    .position(pictureCenter).allowsHitTesting(false)
-            }
-            if picture == nil {
-                GeometryReader { page in
-                    VStack(spacing: 0) {
-                        LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom)
-                            .frame(height: min(180, page.size.height * 0.32))
-                        Spacer(minLength: 0)
-                        LinearGradient(colors: [.clear, .black.opacity(0.88)], startPoint: .top, endPoint: .bottom)
-                            .frame(height: min(380, page.size.height * 0.68))
+            if !commentsOpen {
+                if active && preview.failed {
+                    FeedGestureView(tap: retryPreview).overlay {
+                        Label("重试播放", systemImage: "arrow.clockwise").foregroundStyle(.white)
+                            .position(pictureCenter)
+                            .allowsHitTesting(false).accessibilityHidden(true)
                     }
-                }.allowsHitTesting(false)
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(alignment: .bottom, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        titleButton
-                        if roomy && !drama.summary.isEmpty {
-                            Text(drama.summary).font(.footnote).foregroundStyle(.white.opacity(0.8)).lineLimit(2)
-                        }
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                    let spacing: CGFloat = dockInteractions ? 8 : layout.context.interactionSpacing
-                    let actions = dockInteractions ? AnyLayout(HStackLayout(spacing: spacing)) : AnyLayout(VStackLayout(spacing: spacing))
-                    actions {
-                        favoriteButton
-                        DiscussionControls(showComments: openComments)
-                            .disabled(activeDetail == nil)
-                    }.shadow(color: .black.opacity(0.8), radius: 2, y: 1)
+                } else if active, let player = preview.player {
+                    FeedGestureView(preview: preview, player: player, picture: picture, statusTopInset: insets.top + 64,
+                                    statusTrailingInset: insets.trailing + 20, restoredSpeed: PlaybackSpeed.label(model.speed))
+                        .id(ObjectIdentifier(player))
                 }
-                episodeStrip
-            }.padding(.leading, 16 + insets.leading).padding(.trailing, 16 + insets.trailing).padding(.bottom, 12 + insets.bottom)
+                if active && preview.paused && !preview.ended {
+                    Image(systemName: "play.fill").font(.system(size: 32, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.94)).offset(x: 2)
+                        .frame(width: 68, height: 68).background(.black.opacity(0.42), in: Circle())
+                        .overlay(Circle().stroke(.white.opacity(0.24), lineWidth: 0.75))
+                        .position(pictureCenter).allowsHitTesting(false).accessibilityHidden(true)
+                }
+                if picture == nil { chromeGradient }
+                chrome(dockInteractions: dockInteractions)
+                    .opacity(active && preview.holding ? 0.14 : 1)
+                    .animation(.easeOut(duration: 0.2), value: preview.holding)
+            }
         }
+    }
+
+    private var chromeGradient: some View {
+        VStack(spacing: 0) {
+            LinearGradient(colors: [.black.opacity(0.52), .clear], startPoint: .top, endPoint: .bottom).frame(height: 108)
+            Spacer(minLength: 0)
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0),
+                .init(color: .black.opacity(0.18), location: 0.44),
+                .init(color: .black.opacity(0.88), location: 1)
+            ], startPoint: .top, endPoint: .bottom).frame(height: roomy ? 236 : 196)
+        }.allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    private func chrome(dockInteractions: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .bottom, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    statusPill
+                    titleButton
+                    if roomy && !drama.summary.isEmpty {
+                        Button { withAnimation(.easeOut(duration: 0.18)) { summaryExpanded.toggle() } } label: {
+                            Text(drama.summary).font(.footnote).foregroundStyle(.white.opacity(0.82))
+                                .lineLimit(summaryExpanded ? 3 : 1)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint(summaryExpanded ? "收起简介" : "展开简介")
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                let spacing: CGFloat = dockInteractions ? 8 : layout.context.interactionSpacing
+                let actions = dockInteractions ? AnyLayout(HStackLayout(spacing: spacing)) : AnyLayout(VStackLayout(spacing: spacing))
+                actions {
+                    favoriteButton
+                    DiscussionControls(showComments: openComments)
+                        .opacity(selected ? 1 : 0)
+                        .allowsHitTesting(selected)
+                        .accessibilityHidden(!selected)
+                }.shadow(color: .black.opacity(0.8), radius: 2, y: 1)
+            }
+            episodeStrip
+        }
+        .shadow(color: .black.opacity(0.75), radius: 3, y: 1)
+        .padding(.leading, 16 + insets.leading).padding(.trailing, 16 + insets.trailing).padding(.bottom, 12 + insets.bottom)
     }
 
     private var active: Bool { preview.dramaID == drama.id }
     private var activeDetail: DramaDetail? { active ? preview.detail : nil }
     private var continueEpisode: Episode? { preview.ended ? activeDetail?.episodes.dropFirst().first : nil }
+    private var totalEpisodes: Int { activeDetail?.episodes.count ?? drama.episodeCount }
+
+    private var statusPill: some View {
+        let heat = activeDetail.map { SeriesMetricFormat.heatDisplay(hotScore: $0.hotScore, heatText: $0.heatText) } ?? ""
+        let watched = active ? model.latestProgress(for: drama.id) : nil
+        let status: String
+        if continueEpisode != nil { status = "EP.01 已看完" }
+        else if let watched, watched.episodeIndex > 1 { status = "看至第 \(watched.episodeIndex) 集" }
+        else if active && preview.player != nil { status = "试播 · EP.01" }
+        else { status = totalEpisodes > 0 ? "全 \(totalEpisodes) 集" : "精选短剧" }
+
+        return HStack(spacing: 6) {
+            Circle().fill(continueEpisode == nil ? Color(hex: 0xFF805F) : Color(hex: 0xFFC56B))
+                .frame(width: 6, height: 6).accessibilityHidden(true)
+            Text(status).foregroundStyle(.white.opacity(0.92)).lineLimit(1)
+            if !heat.isEmpty {
+                Text("· \(heat)热播").foregroundStyle(Color(hex: 0xFFD0B8)).lineLimit(1)
+            }
+        }
+        .font(.system(size: 11, weight: .semibold))
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(.black.opacity(0.46), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.white.opacity(0.14), lineWidth: 0.75))
+    }
 
     private var titleButton: some View {
         let currentEpisode = "第 \(activeDetail?.episodes.first?.index ?? 1) 集"
@@ -577,7 +779,6 @@ private struct ImmersivePage: View {
                     Text(drama.title).font(.playbackHeading).lineLimit(2)
                     Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.7))
                 }
-                Text(currentEpisode).font(.playbackHeading).foregroundStyle(.white.opacity(0.85))
             }
             .multilineTextAlignment(.leading)
             .foregroundStyle(.white)
@@ -587,15 +788,17 @@ private struct ImmersivePage: View {
         .buttonStyle(.plain)
         .accessibilityLabel(drama.title)
         .accessibilityValue(currentEpisode)
-        .accessibilityHint("打开剧集详情")
+        .accessibilityHint("打开剧集详情和选集")
         .accessibilityIdentifier("immersive_title_\(index)")
     }
 
     private var episodeStrip: some View {
-        let episodeCount = activeDetail.map { $0.episodes.count } ?? drama.episodeCount
-        let total = episodeCount > 0 ? "全 \(episodeCount) 集" : ""
+        let total = totalEpisodes > 0 ? "全 \(totalEpisodes) 集" : ""
         let title = continueEpisode.map { "继续播放 · 第 \($0.index) 集" } ?? "看全集"
-        let strip = PlaybackEpisodeStrip(title: title, detail: total, chevron: "chevron.right")
+        let progress = active && preview.player != nil ? preview.progress : nil
+        let strip = PlaybackEpisodeStrip(title: title, detail: total,
+                                         symbol: continueEpisode == nil ? "play.fill" : "forward.end.fill",
+                                         chevron: "chevron.right", progress: progress)
         return Button(action: playFull) {
             if model.openingDramaID == drama.id || (active && preview.awaitingHandoff) {
                 DelayedPlaybackLoading {
@@ -611,24 +814,31 @@ private struct ImmersivePage: View {
         .accessibilityLabel(title)
         .accessibilityValue(total)
         .accessibilityHint("进入播放器，可在播放器选集")
+        .accessibilityAction(named: Text("选集")) { openDetails() }
         .accessibilityIdentifier("immersive_play_\(index)")
     }
 
     private var favoriteButton: some View {
-        FollowDramaButton(seriesID: drama.id, selected: library.isFavorite(drama)) {
-            library.toggleFavorite(drama)
+        let selected = library.isFavorite(drama) || model.isFavorite(drama)
+        let pending = model.isFavoritePending(drama)
+        let busy = model.isFavoriteBusy(drama)
+        return FollowDramaButton(seriesID: drama.id, selected: selected, pending: pending,
+                                 deviceOnly: !account.authenticated) {
+            model.toggleFavorite(activeDetail?.drama ?? drama)
         }
+        .opacity(busy ? 0.65 : 1)
+        .disabled(busy)
         .accessibilityIdentifier("immersive_favorite_\(index)")
     }
 
     private func playFull() {
         let continuing = continueEpisode != nil
-        if active, !preview.failed, continuing || !preview.ended {
-            preview.requestHandoff(index: continuing ? 1 : 0, present: presentPlayback)
-        } else if continuing, let detail = preview.detail {
+        if active, !preview.failed, continuing || !preview.ended,
+           preview.requestHandoff(index: continuing ? 1 : 0, present: presentPlayback, onFailure: openPlayback) { return }
+        if continuing, let detail = activeDetail {
             model.play(detail, index: 1, present: presentPlayback)
         } else {
-            model.play(drama, present: presentPlayback)
+            openPlayback()
         }
     }
 }
@@ -729,9 +939,13 @@ struct DiscoverView: View {
             }
             HStack(spacing: 10) {
                 SearchEntry(title: "搜索剧名或关键词")
+                NavigationLink { NewDramaCalendarView() } label: {
+                    Label("上新", systemImage: "calendar").font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.accent)
+                        .padding(.horizontal, 11).frame(minHeight: 44).background(model.appearance.surface, in: Capsule())
+                }.buttonStyle(.plain).accessibilityLabel("新剧上新日历")
                 NavigationLink { RankView() } label: {
                     Label("榜单", systemImage: "chart.bar.fill").font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.accent)
-                        .padding(.horizontal, 12).frame(minHeight: 44).background(model.appearance.surface, in: Capsule())
+                        .padding(.horizontal, 11).frame(minHeight: 44).background(model.appearance.surface, in: Capsule())
                 }.buttonStyle(.plain).accessibilityLabel("榜单")
             }
             HStack(spacing: 10) { ForEach(genres, id: \.0) { value, name in ChoiceChip(title: name, selected: genre == value) { genre = value } }; Spacer(minLength: 0) }
@@ -867,7 +1081,7 @@ struct SearchView: View {
                             focused = true
                         }
                     if !query.isEmpty {
-                        Button { query = "" } label: {
+                        Button(action: clearQuery) {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(model.appearance.muted)
                         }.accessibilityLabel("清空搜索词")
                     }
@@ -887,8 +1101,45 @@ struct SearchView: View {
                     }
                 }.padding(.horizontal, 12).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
             }
+            if submitted.isEmpty && suggestions.isEmpty && !model.searchHistory.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("最近搜索").font(.subheadline.bold()).foregroundStyle(model.appearance.ink)
+                        Spacer()
+                        Button("清空") { model.clearSearchHistory() }
+                            .font(.caption)
+                            .foregroundStyle(model.appearance.muted)
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("search.historyClear")
+                    }
+                    WrapFlowLayout(spacing: 8) {
+                        ForEach(model.searchHistory, id: \.self) { term in
+                            HStack(spacing: 4) {
+                                Button { query = term; submit() } label: {
+                                    Text(term).font(.caption).foregroundStyle(model.appearance.ink).lineLimit(1)
+                                }.buttonStyle(.plain)
+                                Button { model.removeSearchHistory(term) } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(model.appearance.muted)
+                                        .frame(width: 18, height: 18)
+                                }.buttonStyle(.plain).accessibilityLabel("删除搜索记录 \(term)")
+                            }
+                            .padding(.leading, 11)
+                            .padding(.trailing, 5)
+                            .padding(.vertical, 5)
+                            .background(model.appearance.surface, in: Capsule())
+                        }
+                    }
+                }
+                .accessibilityIdentifier("search.history")
+            }
         } results: {
-            if submitted.isEmpty { EmptyStateView(symbol: "magnifyingglass", title: "寻找你的下一部好剧", message: "输入剧名或关键词，发现喜欢的故事。") }
+            if submitted.isEmpty {
+                if model.searchHistory.isEmpty {
+                    EmptyStateView(symbol: "magnifyingglass", title: "寻找你的下一部好剧", message: "输入剧名或关键词，发现喜欢的故事。")
+                }
+            }
             else {
                 SectionHeading(title: "“\(submitted)”的结果", subtitle: "\(loader.dramas.count) 部")
                 LazyVStack(spacing: 12) { ForEach(loader.dramas) { drama in DramaListRow(drama: drama).onAppear { loader.itemAppeared(drama) { load() } } } }
@@ -912,6 +1163,7 @@ struct SearchView: View {
             .onAppear {
                 if initialSearchPending {
                     initialSearchPending = false
+                    model.recordSearchHistory(submitted)
                     load(reset: true)
                 }
             }
@@ -922,10 +1174,25 @@ struct SearchView: View {
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 guard !Task.isCancelled else { return }
                 let rows = (try? await DramaAPI.shared.suggestions(query: value)) ?? []
-                if !Task.isCancelled { suggestions = rows }
+                if !Task.isCancelled, value != submitted { suggestions = rows }
             }
     }
-    private func submit() { let value = query.trimmingCharacters(in: .whitespacesAndNewlines); guard !value.isEmpty else { return }; suggestions = []; focused = false; submitted = value; load(reset: true) }
+    private func clearQuery() {
+        query = ""
+        submitted = ""
+        suggestions = []
+        loader.restore(key: nil)
+    }
+
+    private func submit() {
+        let value = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return }
+        suggestions = []
+        focused = false
+        submitted = value
+        model.recordSearchHistory(value)
+        load(reset: true)
+    }
     private func refresh() async {
         guard !submitted.isEmpty else { return }
         await load(refreshing: true)?.value

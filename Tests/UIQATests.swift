@@ -161,18 +161,18 @@ final class HongguoQATests: XCTestCase {
         playFull.tap()
         assertPlayback("播放中", in: app)
         let done = openPlayerMore(in: app)
-        assertPlayerChoice("1080P", in: app)
-        let lowerQuality = app.buttons["720P"]
-        XCTAssertTrue(lowerQuality.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        assertPlayerChoice(app.buttons["player.more.quality.1080p"])
+        let lowerQuality = app.buttons["player.more.quality.720p"]
+        revealMoreOption(lowerQuality, in: app.scrollViews["player.more.options"])
         lowerQuality.tap()
-        assertPlayerChoice("720P", in: app)
+        assertPlayerChoice(lowerQuality)
         XCTAssertTrue(done.isHittable)
         capture("player-quality-720")
-        closePlayerMore(done)
+        closePlayerMore(done, in: app)
         assertPlayback("播放中", in: app)
         let reopened = openPlayerMore(in: app)
-        assertPlayerChoice("720P", in: app)
-        closePlayerMore(reopened)
+        assertPlayerChoice(lowerQuality)
+        closePlayerMore(reopened, in: app)
         app.buttons["关闭播放器"].tap()
         XCTAssertTrue(app.buttons["immersive_exit"].waitForExistence(timeout: 10))
         swipeRight(in: app.scrollViews["immersive_feed"], from: 0.25)
@@ -298,8 +298,8 @@ final class HongguoQATests: XCTestCase {
                 defer { app.terminate() }
 
                 let home = app.tabBars.buttons["首页"]
-                let discover = app.tabBars.buttons[immersive ? "剧场" : "发现"]
-                let library = app.tabBars.buttons[immersive ? "追剧" : "片单"]
+                let discover = app.tabBars.buttons["发现"]
+                let library = app.tabBars.buttons["片单"]
                 let my = app.tabBars.buttons["我的"]
                 let homeSearch = app.buttons[immersive ? "搜索" : "搜索短剧"]
                 let discoverSearch = app.buttons["搜索短剧"]
@@ -320,6 +320,7 @@ final class HongguoQATests: XCTestCase {
                 discover.tap()
                 openAndReturn(discoverSearch, title: "搜索", tab: discover)
                 openAndReturn(app.buttons["榜单"], title: "榜单", tab: discover)
+                openAndReturn(app.buttons["新剧上新日历"], title: "新剧上新", tab: discover)
                 library.tap()
                 openAndReturn(app.buttons["红果账号"], title: "我的账号", tab: library)
                 my.tap()
@@ -524,7 +525,7 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(app.textFields["搜索剧名或关键词"].wait(for: \.isHittable, toEqual: true, timeout: 5))
         assertTabBarHidden(in: app, on: "返回到搜索结果")
         swipeRight(in: app, from: 0)
-        XCTAssertTrue(app.tabBars.buttons["剧场"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.tabBars.buttons["发现"].wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
 
     func testRealNavigationAndPlayback() throws {
@@ -537,9 +538,9 @@ final class HongguoQATests: XCTestCase {
         }
         XCTAssertTrue(app.tabBars.buttons["首页"].waitForExistence(timeout: 10))
         capture("02-home")
-        let libraryTab = app.tabBars.buttons.matching(NSPredicate(format: "label IN %@", ["片单", "追剧"])).firstMatch
-        libraryTab.tap()
-        XCTAssertTrue(app.staticTexts["本机记录"].waitForExistence(timeout: 5))
+        app.tabBars.buttons["片单"].tap()
+        let historySection = app.segmentedControls.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "观看历史")).firstMatch
+        XCTAssertTrue(historySection.waitForExistence(timeout: 5))
         capture("03-library")
         app.tabBars.buttons["我的"].tap(); capture("04-my")
         app.buttons["my.settings"].tap()
@@ -550,7 +551,7 @@ final class HongguoQATests: XCTestCase {
         let playFull = app.buttons["immersive_play_0"]
         XCTAssertTrue(playFull.wait(for: \.label, toEqual: "看全集", timeout: 35))
         capture("06-immersive-home")
-        app.tabBars.buttons["剧场"].tap()
+        app.tabBars.buttons["发现"].tap()
         XCTAssertTrue(app.buttons["搜索短剧"].waitForExistence(timeout: 10))
         capture("07-discover")
         app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "筛选条件")).firstMatch.tap()
@@ -565,27 +566,29 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(app.navigationBars["剧集详情"].waitForExistence(timeout: 10))
         waitForDetailPlaybackOptions(in: app)
         capture("09-detail")
-        if app.buttons["本机收藏"].exists { app.buttons["本机收藏"].tap() }
+        let favorite = app.buttons["detail.favorite"]
+        if favorite.exists && favorite.label == "收藏" { favorite.tap() }
         openFirstEpisodeFromDetail(in: app)
         XCTAssertTrue(app.buttons["关闭播放器"].waitForExistence(timeout: 10))
         assertPlayback("播放中", in: app, timeout: 90)
         capture("10-player-live")
         let done = openPlayerMore(in: app)
-        for label in ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×"] {
-            XCTAssertTrue(app.buttons[label].waitForExistence(timeout: 5), label)
+        let faster = app.buttons["player.more.speed.1.5×"]
+        revealMoreOption(faster, in: app.scrollViews["player.more.options"])
+        for label in ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×", "2.5×", "3×"] {
+            XCTAssertTrue(app.buttons["player.more.speed.\(label)"].waitForExistence(timeout: 5), label)
         }
-        assertPlayerChoice("1×", in: app)
-        let faster = app.buttons["1.5×"]
-        XCTAssertTrue(faster.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        assertPlayerChoice(app.buttons["player.more.speed.1×"])
         capture("11-speed-picker")
         faster.tap()
-        assertPlayerChoice("1.5×", in: app)
-        XCTAssertTrue(done.isHittable)
-        closePlayerMore(done)
+        assertPlayerChoice(faster)
+        XCTAssertTrue(done.exists)
+        closePlayerMore(done, in: app)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.45)).press(forDuration: 0.7)
         let reopened = openPlayerMore(in: app)
-        assertPlayerChoice("1.5×", in: app)
-        closePlayerMore(reopened)
+        revealMoreOption(faster, in: app.scrollViews["player.more.options"])
+        assertPlayerChoice(faster)
+        closePlayerMore(reopened, in: app)
         app.buttons["视频画面"].swipeUp()
         assertEpisode(2, in: app)
         assertPlayback("播放中", in: app, timeout: 90)
@@ -595,7 +598,7 @@ final class HongguoQATests: XCTestCase {
         assertPlayback("播放中", in: app, timeout: 90)
         capture("12a-drag-previous")
         app.buttons["player.episodes"].tap()
-        assertPlayerChoice("1", in: app)
+        assertPlayerChoice(app.buttons["1"])
         let thirdEpisode = app.buttons["3"]
         XCTAssertTrue(thirdEpisode.wait(for: \.isHittable, toEqual: true, timeout: 5))
         capture("12b-episode-picker"); thirdEpisode.tap()
@@ -605,7 +608,9 @@ final class HongguoQATests: XCTestCase {
         let history = app.buttons.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", playedDrama, "第 3 集 ·")).firstMatch
         capture("12c-third-episode")
         app.buttons["关闭播放器"].tap()
-        app.tabBars.buttons["追剧"].tap()
+        app.tabBars.buttons["片单"].tap()
+        XCTAssertTrue(historySection.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        historySection.tap()
         XCTAssertTrue(history.waitForExistence(timeout: 10))
         capture("13-library-history")
         app.tabBars.buttons["我的"].tap()
@@ -632,10 +637,14 @@ final class HongguoQATests: XCTestCase {
         defer { device.orientation = previousOrientation }
         device.orientation = .portrait
         let app = testApplication()
-        app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
+        app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO",
+                               "-autoNext", "NO", "-portraitHideStatusBar", "NO", "-danmaku_enabled", "NO", "-speed", "0.5"]
         app.launch()
         openFirstEpisode(in: app, search: "灵葫仙缘")
         assertPlayback("播放中", in: app)
+        let video = app.buttons["视频画面"]
+        video.coordinate(withNormalizedOffset: CGVector(dx: 0.30, dy: 0.5)).doubleTap()
+        assertPlayback("已暂停", in: app, timeout: 5)
 
         let favorite = app.buttons["player.favorite"]
         let favoriteLoaded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value ENDSWITH %@", "人收藏"), object: favorite)
@@ -654,8 +663,6 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(comments.waitForExistence(timeout: 5))
         comments.buttons["完成"].tap()
 
-        let video = app.buttons["视频画面"]
-        video.coordinate(withNormalizedOffset: CGVector(dx: 0.30, dy: 0.5)).doubleTap()
         assertPlayback("已暂停", in: app, timeout: 5)
         capture("portrait-count-badges")
         device.orientation = .landscapeLeft
@@ -668,8 +675,9 @@ final class HongguoQATests: XCTestCase {
         device.orientation = .portrait
         try assertProgressAdvances(in: app)
         let done = openPlayerMore(in: app)
-        let clean = app.buttons["清屏播放"]
-        revealMoreOption(clean, in: app)
+        let clean = app.buttons["player.more.cleanScreen"]
+        XCTAssertTrue(clean.wait(for: \.label, toEqual: "竖屏沉浸", timeout: 5))
+        revealMoreOption(clean, in: app.scrollViews["player.more.options"])
         clean.tap()
         XCTAssertTrue(done.wait(for: \.exists, toEqual: false, timeout: 5))
         XCTAssertFalse(favorite.isHittable)
@@ -780,7 +788,7 @@ final class HongguoQATests: XCTestCase {
             device.orientation = previousOrientation
         }
         app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO",
-                               "-speed", "1", "-autoNext", "NO"]
+                               "-speed", "1", "-autoNext", "NO", "-portraitHideStatusBar", "NO"]
         app.launch()
         openFirstEpisode(in: app, search: "无限白粥")
         let picture = app.buttons["视频画面"]
@@ -790,8 +798,13 @@ final class HongguoQATests: XCTestCase {
             picture.value as? String == "播放中" || finished.exists
         }, object: nil)
         XCTAssertEqual(XCTWaiter.wait(for: [startedOrFinished], timeout: 60), .completed)
-        if !finished.exists { video.doubleTap() }
+        if finished.exists {
+            video.doubleTap()
+            assertPlayback("播放中", in: app)
+        }
+        video.doubleTap()
         assertPlayback("已暂停", in: app, timeout: 5)
+        XCTAssertFalse(finished.exists)
 
         let title = app.buttons["player.dramaTitle"]
         let episodes = app.buttons["player.episodes"]
@@ -804,16 +817,18 @@ final class HongguoQATests: XCTestCase {
         }
 
         let done = openPlayerMore(in: app)
-        assertPlayerChoice("1×", in: app)
-        let faster = app.buttons["1.5×"]
-        XCTAssertTrue(faster.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        let moreOptions = app.scrollViews["player.more.options"]
+        let faster = app.buttons["player.more.speed.1.5×"]
+        revealMoreOption(faster, in: moreOptions)
+        assertPlayerChoice(app.buttons["player.more.speed.1×"])
         faster.tap()
-        assertPlayerChoice("1.5×", in: app)
-        XCTAssertTrue(done.isHittable)
+        assertPlayerChoice(faster)
+        XCTAssertTrue(done.exists)
         capture("player-more-speed-1.5x")
 
-        let cleanScreen = app.buttons["清屏播放"]
-        revealMoreOption(cleanScreen, in: app)
+        let cleanScreen = app.buttons["player.more.cleanScreen"]
+        revealMoreOption(cleanScreen, in: moreOptions, towardTop: true)
+        XCTAssertEqual(cleanScreen.label, "竖屏沉浸")
         cleanScreen.tap()
         XCTAssertTrue(done.wait(for: \.exists, toEqual: false, timeout: 5))
         for overlay in overlays {
@@ -827,28 +842,45 @@ final class HongguoQATests: XCTestCase {
         assertEpisode(1, in: app)
 
         let reopened = openPlayerMore(in: app)
-        assertPlayerChoice("1.5×", in: app)
-        let timer = app.buttons["定时关闭"]
-        revealMoreOption(timer, in: app)
-        for (choice, status) in [("播完本集", "本集结束后关闭"), ("30 分钟", "30 分钟后关闭"), ("关闭", "关闭")] {
+        XCTAssertTrue(cleanScreen.wait(for: \.label, toEqual: "退出沉浸", timeout: 5))
+        revealMoreOption(faster, in: moreOptions)
+        assertPlayerChoice(faster)
+        let timer = app.buttons["player.more.sleepTimer"]
+        revealMoreOption(timer, in: moreOptions, towardTop: true)
+        let timerBack = app.buttons["player.sleepTimer.back"]
+        let timerOff = app.buttons["player.sleepTimer.off"]
+        let endOfEpisode = app.buttons["player.sleepTimer.endOfEpisode"]
+        let thirtyMinutes = app.buttons["player.sleepTimer.preset.30"]
+        var previousChoice = timerOff
+        let timerChoices = [(endOfEpisode, "播完本集"), (thirtyMinutes, "30:00|29:[0-5][0-9]"), (timerOff, "定时关闭")]
+        for (index, (choice, statusPattern)) in timerChoices.enumerated() {
+            XCTAssertTrue(timer.wait(for: \.isHittable, toEqual: true, timeout: 5))
             timer.tap()
-            if choice == "播完本集" {
-                for label in ["播完本集", "15 分钟", "30 分钟", "60 分钟", "关闭"] {
-                    XCTAssertTrue(app.buttons[label].waitForExistence(timeout: 5), label)
+            revealMoreOption(timerBack, in: moreOptions, towardTop: true)
+            assertPlayerChoice(previousChoice)
+            if index == 0 {
+                for minutes in [15, 30, 60] {
+                    XCTAssertTrue(app.buttons["player.sleepTimer.preset.\(minutes)"].waitForExistence(timeout: 5))
                 }
                 capture("player-sleep-timer-options")
             }
-            app.buttons[choice].tap()
-            let updated = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", status), object: timer)
+            revealMoreOption(choice, in: moreOptions)
+            choice.tap()
+            assertPlayerChoice(choice)
+            XCTAssertFalse(previousChoice.isSelected)
+            previousChoice = choice
+            revealMoreOption(timerBack, in: moreOptions, towardTop: true)
+            timerBack.tap()
+            let updated = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label MATCHES %@", statusPattern), object: timer)
             XCTAssertEqual(XCTWaiter.wait(for: [updated], timeout: 5), .completed)
         }
-        closePlayerMore(reopened)
+        closePlayerMore(reopened, in: app)
         assertEpisode(1, in: app)
         XCTAssertTrue(episodes.wait(for: \.isHittable, toEqual: true, timeout: 5))
         episodes.tap()
         let picker = app.navigationBars["选集"]
         XCTAssertTrue(picker.waitForExistence(timeout: 5))
-        assertPlayerChoice("1", in: app)
+        assertPlayerChoice(app.buttons["1"])
         let secondEpisode = app.buttons["2"]
         XCTAssertTrue(secondEpisode.wait(for: \.isHittable, toEqual: true, timeout: 5))
         capture("player-episode-picker")
@@ -1126,13 +1158,17 @@ final class HongguoQATests: XCTestCase {
             XCTAssertEqual(playerTitle.label, "\(firstName)，第 1 集")
             assertPlayback("播放中", in: app)
             let done = openPlayerMore(in: app)
-            assertPlayerChoice("1.5×", in: app)
-            closePlayerMore(done)
+            let selectedSpeed = app.buttons["player.more.speed.1.5×"]
+            let moreOptions = app.scrollViews["player.more.options"]
+            revealMoreOption(selectedSpeed, in: moreOptions)
+            assertPlayerChoice(selectedSpeed)
+            closePlayerMore(done, in: app)
             lockAndUnlock(app.buttons["视频画面"], buttonID: "player.speedUnlock")
             assertPlayback("播放中", in: app, timeout: 5)
             let reopened = openPlayerMore(in: app)
-            assertPlayerChoice("1.5×", in: app)
-            closePlayerMore(reopened)
+            revealMoreOption(selectedSpeed, in: moreOptions)
+            assertPlayerChoice(selectedSpeed)
+            closePlayerMore(reopened, in: app)
             let progress = app.sliders["播放进度"]
             func progressPercent() -> Double? {
                 guard let value = progress.value as? String else { return nil }
@@ -1292,11 +1328,14 @@ final class HongguoQATests: XCTestCase {
         assertPlayback("已暂停", in: app, timeout: 5)
         expectValue("关闭", of: toggle)
         let moreDone = openPlayerMore(in: app)
-        let moreDanmakuRow = app.switches["显示本集弹幕"]
-        revealMoreOption(moreDanmakuRow, in: app)
-        let nestedMoreDanmaku = moreDanmakuRow.switches.firstMatch
-        expectValue("0", of: nestedMoreDanmaku.exists ? nestedMoreDanmaku : moreDanmakuRow)
-        closePlayerMore(moreDone)
+        openPlayerMoreDanmaku(in: app)
+        let moreDanmakuSwitch = app.scrollViews["player.more.danmaku.options"].switches.firstMatch
+        XCTAssertTrue(moreDanmakuSwitch.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        expectValue("0", of: moreDanmakuSwitch)
+        let danmakuBack = app.buttons["player.more.danmaku.back"]
+        XCTAssertTrue(danmakuBack.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        danmakuBack.tap()
+        closePlayerMore(moreDone, in: app)
         app.terminate(); app.launch()
         XCTAssertTrue(toggle.wait(for: \.isHittable, toEqual: true, timeout: 45))
         XCTAssertTrue(toggle.wait(for: \.isEnabled, toEqual: true, timeout: 30))
@@ -1335,43 +1374,42 @@ final class HongguoQATests: XCTestCase {
             app.terminate()
             device.orientation = previousOrientation
         }
-        app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
+        app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO",
+                               "-autoNext", "NO", "-danmaku_enabled", "YES"]
 
-        let font = app.segmentedControls["player.danmaku.fontSize"]
-        let speed = app.segmentedControls["player.danmaku.scrollSpeed"]
-        let scroll = app.scrollViews.containing(.segmentedControl, identifier: "player.danmaku.fontSize").firstMatch
-
-        @MainActor func reveal(_ option: XCUIElement, line: UInt = #line) {
-            for _ in 0..<4 where !option.isHittable { scroll.swipeUp() }
-            XCTAssertTrue(option.wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
+        let scroll = app.scrollViews["player.more.danmaku.options"]
+        func choices(for label: String) -> XCUIElementQuery {
+            scroll.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "\(label) "))
         }
+        let fonts = choices(for: "字体大小")
+        let speeds = choices(for: "移动速度")
+        let done = app.buttons["player.more.danmaku.done"]
 
-        @MainActor func select(_ label: String, in picker: XCUIElement, line: UInt = #line) {
-            let option = picker.buttons[label]
-            reveal(option, line: line)
+        func select(_ option: XCUIElement, line: UInt = #line) {
+            revealMoreOption(option, in: scroll, line: line)
             option.tap()
-            XCTAssertTrue(option.wait(for: \.isSelected, toEqual: true, timeout: 5), line: line)
+            assertPlayerChoice(option, line: line)
         }
 
         app.launch()
         openFirstEpisode(in: app, search: "灵葫仙缘")
-        let done = openPlayerMore(in: app)
-        XCTAssertTrue(scroll.waitForExistence(timeout: 5))
-        reveal(font.buttons["大"])
-        XCTAssertEqual(font.buttons.allElementsBoundByIndex.map(\.label), ["极小", "小", "标准", "大", "特大"])
-        let originalFont = try XCTUnwrap(font.buttons.allElementsBoundByIndex.first(where: \.isSelected)?.label)
-        let newFont = originalFont == "大" ? "小" : "大"
-        select(newFont, in: font)
+        openPlayerMore(in: app)
+        openPlayerMoreDanmaku(in: app)
+        revealMoreOption(fonts["字体大小 大"], in: scroll)
+        XCTAssertEqual(fonts.allElementsBoundByIndex.map(\.label), ["极小", "小", "标准", "大", "特大"].map { "字体大小 \($0)" })
+        let originalFont = try XCTUnwrap(fonts.allElementsBoundByIndex.first(where: \.isSelected)?.label)
+        let newFont = fonts[originalFont == "字体大小 大" ? "字体大小 小" : "字体大小 大"]
+        select(newFont)
         XCTAssertTrue(done.isHittable, "Font selection must keep the More panel open")
 
-        reveal(speed.buttons["快"])
-        XCTAssertEqual(speed.buttons.allElementsBoundByIndex.map(\.label), ["很慢", "慢", "标准", "快", "很快"])
-        let originalSpeed = try XCTUnwrap(speed.buttons.allElementsBoundByIndex.first(where: \.isSelected)?.label)
-        let newSpeed = originalSpeed == "快" ? "慢" : "快"
-        select(newSpeed, in: speed)
+        revealMoreOption(speeds["移动速度 快"], in: scroll)
+        XCTAssertEqual(speeds.allElementsBoundByIndex.map(\.label), ["很慢", "慢", "标准", "快", "很快"].map { "移动速度 \($0)" })
+        let originalSpeed = try XCTUnwrap(speeds.allElementsBoundByIndex.first(where: \.isSelected)?.label)
+        let newSpeed = speeds[originalSpeed == "移动速度 快" ? "移动速度 慢" : "移动速度 快"]
+        select(newSpeed)
         XCTAssertTrue(done.isHittable, "Danmaku speed selection must keep the More panel open")
         capture("player-more-danmaku-settings")
-        closePlayerMore(done)
+        closePlayerMore(done, in: app)
 
         for relaunch in [false, true] {
             if relaunch {
@@ -1379,12 +1417,13 @@ final class HongguoQATests: XCTestCase {
                 app.launch()
                 openFirstEpisode(in: app, search: "灵葫仙缘")
             }
-            let reopened = openPlayerMore(in: app)
-            reveal(font.buttons[newFont])
-            XCTAssertTrue(font.buttons[newFont].isSelected)
-            reveal(speed.buttons[newSpeed])
-            XCTAssertTrue(speed.buttons[newSpeed].isSelected)
-            closePlayerMore(reopened)
+            openPlayerMore(in: app)
+            openPlayerMoreDanmaku(in: app)
+            revealMoreOption(newFont, in: scroll)
+            assertPlayerChoice(newFont)
+            revealMoreOption(newSpeed, in: scroll)
+            assertPlayerChoice(newSpeed)
+            closePlayerMore(done, in: app)
         }
     }
 
@@ -1446,7 +1485,7 @@ final class HongguoQATests: XCTestCase {
     }
 
     private func searchAndOpenDetail(in app: XCUIApplication, search: String) {
-        let discover = app.tabBars.buttons["剧场"]
+        let discover = app.tabBars.buttons["发现"]
         XCTAssertTrue(discover.waitForExistence(timeout: 25)); discover.tap()
         let searchButton = app.buttons["搜索短剧"]
         XCTAssertTrue(searchButton.waitForExistence(timeout: 15)); searchButton.tap()
@@ -1508,29 +1547,40 @@ final class HongguoQATests: XCTestCase {
         }
     }
 
+    @discardableResult
     private func openPlayerMore(in app: XCUIApplication, line: UInt = #line) -> XCUIElement {
         let more = app.buttons["player.more"]
         XCTAssertTrue(more.wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
         more.tap()
-        let done = app.navigationBars["更多"].buttons["完成"]
-        XCTAssertTrue(done.wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
-        return done
+        let close = app.buttons["player.more.close"]
+        XCTAssertTrue(close.wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
+        return close
     }
 
-    private func revealMoreOption(_ option: XCUIElement, in app: XCUIApplication, line: UInt = #line) {
-        if !option.isHittable { app.scrollViews.firstMatch.swipeUp() }
-        XCTAssertTrue(option.wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
+    private func openPlayerMoreDanmaku(in app: XCUIApplication, line: UInt = #line) {
+        let settings = app.buttons["player.more.danmakuSettings"]
+        revealMoreOption(settings, in: app.scrollViews["player.more.options"], line: line)
+        settings.tap()
+        XCTAssertTrue(app.buttons["player.more.danmaku.done"].wait(for: \.isHittable, toEqual: true, timeout: 5), line: line)
     }
 
-    private func assertPlayerChoice(_ label: String, in app: XCUIApplication, line: UInt = #line) {
-        let option = app.buttons[label]
-        XCTAssertTrue(option.wait(for: \.isSelected, toEqual: true, timeout: 5), "Expected selected option \(label)", line: line)
+    private func revealMoreOption(_ option: XCUIElement, in scroll: XCUIElement, towardTop: Bool = false, line: UInt = #line) {
+        if !option.isHittable, scroll.waitForExistence(timeout: 5) {
+            for _ in 0..<3 where !option.isHittable {
+                if towardTop { scroll.swipeDown() } else { scroll.swipeUp() }
+            }
+        }
+        XCTAssertTrue(option.wait(for: \.isHittable, toEqual: true, timeout: 5), "Expected hittable option \(option)", line: line)
     }
 
-    private func closePlayerMore(_ done: XCUIElement, line: UInt = #line) {
-        XCTAssertTrue(done.isHittable, line: line)
-        done.tap()
-        XCTAssertTrue(done.wait(for: \.exists, toEqual: false, timeout: 5), line: line)
+    private func assertPlayerChoice(_ option: XCUIElement, line: UInt = #line) {
+        XCTAssertTrue(option.wait(for: \.isSelected, toEqual: true, timeout: 5), "Expected selected option \(option)", line: line)
+    }
+
+    private func closePlayerMore(_ close: XCUIElement, in app: XCUIApplication, line: UInt = #line) {
+        revealMoreOption(close, in: app.scrollViews["player.more.options"], towardTop: true, line: line)
+        close.tap()
+        XCTAssertTrue(close.wait(for: \.exists, toEqual: false, timeout: 5), line: line)
     }
 
     private func assertEpisode(_ episode: Int, in app: XCUIApplication, line: UInt = #line) {

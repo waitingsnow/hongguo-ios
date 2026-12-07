@@ -10,7 +10,9 @@ ln -s \
   "$project_dir/Sources/Networking/Discussion/EpisodeDanmakuAPI.swift" \
   "$project_dir/Sources/Danmaku/DanmakuRepository.swift" "$project_dir/Sources/Danmaku/DanmakuLoader.swift" \
   "$project_dir/Sources/Danmaku/DanmakuPrefs.swift" "$project_dir/Sources/Danmaku/DanmakuEmoji.swift" \
+  "$project_dir/Sources/Danmaku/DanmakuEmojiPack.swift" \
   "$project_dir/Tests/NetworkSelfTest.swift" "$project_dir/Tests/DanmakuChecks.swift" \
+  "$project_dir/Tests/EpisodeCommentsChecks.swift" \
   "$project_dir/Tests/PlaybackRecoveryChecks.swift" \
   "$project_dir/Tests/PublicEpisodeSourceChecks.swift" \
   "$project_dir/Tests/MobilePlaybackChecks.swift" "$work_dir/Sources"

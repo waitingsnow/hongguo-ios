@@ -4,7 +4,9 @@ import UIKit
 
 final class DanmakuView: UIView {
     private struct Active {
+        let rawText: String
         var text: NSAttributedString
+        var textImage: UIImage?
         let badge: String?
         var textWidth: CGFloat
         var width: CGFloat
@@ -22,6 +24,8 @@ final class DanmakuView: UIView {
     private var earliestAnchorMs: Int64 = 0
     private var bufferedCount = 0
     private var displayLink: CADisplayLink?
+    private var emojiPackObserver: NSObjectProtocol?
+    private let emojiPack: DanmakuEmojiPack
 
     @MainActor
     private final class DisplayLinkProxy: NSObject {
@@ -34,7 +38,9 @@ final class DanmakuView: UIView {
     private var font = UIFont.systemFont(ofSize: 18 * DanmakuPrefs.fontScale(DanmakuPrefs.fontDefault))
     private var textAttributes: [NSAttributedString.Key: Any] = [:]
     private var badgeImages: [String: UIImage] = [:]
+    private var emojiImages: [String: UIImage] = [:]
     private var textOpacity: CGFloat { CGFloat(settings.opacity) / 100 }
+    private var textInset: CGFloat { ceil(font.pointSize / 3) }
     private var badgeGap: CGFloat { font.pointSize / 3 }
     private var minimumGap: CGFloat { DanmakuPrefs.gap(settings.density) }
     private var pitch: CGFloat { font.lineHeight * DanmakuPrefs.linePitch(settings.density) }
@@ -44,9 +50,10 @@ final class DanmakuView: UIView {
     private let baseCrossMs: Double
     private var crossMs: Double
 
-    init(crossMs: Double = 9_000) {
+    init(crossMs: Double = 9_000, emojiPack: DanmakuEmojiPack = .shared) {
         baseCrossMs = crossMs
         self.crossMs = crossMs
+        self.emojiPack = emojiPack
         super.init(frame: .zero)
         isOpaque = false
         backgroundColor = .clear
@@ -54,12 +61,18 @@ final class DanmakuView: UIView {
         isAccessibilityElement = false
         isHidden = true
         updateTextStyle()
+        if #available(iOS 17.0, *) {
+            registerForTraitChanges([UITraitDisplayScale.self]) { (view: DanmakuView, _: UITraitCollection) in
+                view.updateDisplayScale()
+            }
+        }
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("unsupported") }
 
     deinit {
         displayLink?.invalidate()
+        if let emojiPackObserver { NotificationCenter.default.removeObserver(emojiPackObserver) }
     }
 
     func configure(settings: DanmakuSettings, bandHeight: CGFloat) {
@@ -78,6 +91,9 @@ final class DanmakuView: UIView {
         }
         let styleChanged = previous.font != settings.font || previous.effect != settings.effect || previous.opacity != settings.opacity
         if styleChanged { updateTextStyle() }
+        if previous.blockedWords != settings.blockedWords && !settings.blockedWords.isEmpty {
+            active.removeAll { DanmakuPrefs.isBlocked($0.rawText, words: settings.blockedWords) }
+        }
         layoutTracks(at: now, restyle: styleChanged)
         setNeedsDisplay()
     }
@@ -93,6 +109,7 @@ final class DanmakuView: UIView {
             textAttributes[.shadow] = shadow
         }
         badgeImages.removeAll(keepingCapacity: true)
+        emojiImages.removeAll(keepingCapacity: true)
     }
 
     func bind(loader: DanmakuLoader, positionMs: @escaping () -> Int64, needMore: @escaping (Int64) -> Void) {
@@ -104,6 +121,19 @@ final class DanmakuView: UIView {
         earliestAnchorMs = max(0, lastEmitMs - Int64(crossMs))
         bufferedCount = 0
         lastPumpAt = ProcessInfo.processInfo.systemUptime
+        emojiPackObserver = NotificationCenter.default.addObserver(
+            forName: DanmakuEmojiPack.didUpdateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isHidden else { return }
+                self.emojiImages.removeAll(keepingCapacity: true)
+                self.layoutTracks(at: self.positionMs(), restyle: true)
+                self.setNeedsDisplay()
+            }
+        }
+        emojiPack.prepareIfNeeded()
         let link = CADisplayLink(target: DisplayLinkProxy(self), selector: #selector(DisplayLinkProxy.tick))
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -114,11 +144,14 @@ final class DanmakuView: UIView {
     func unbind() {
         displayLink?.invalidate()
         displayLink = nil
+        if let emojiPackObserver { NotificationCenter.default.removeObserver(emojiPackObserver) }
+        emojiPackObserver = nil
         loader = nil
         needMore = { _ in }
         positionMs = { 0 }
         active.removeAll()
         badgeImages.removeAll()
+        emojiImages.removeAll()
         isHidden = true
     }
 
@@ -138,6 +171,18 @@ final class DanmakuView: UIView {
         setNeedsDisplay()
     }
 
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if #unavailable(iOS 17.0), previousTraitCollection?.displayScale != traitCollection.displayScale {
+            updateDisplayScale()
+        }
+    }
+
+    private func updateDisplayScale() {
+        layoutTracks(at: positionMs(), restyle: true)
+        setNeedsDisplay()
+    }
+
     /// The original anchor preserves crossing progress at the new width. Only discard a comment if
     /// it has actually left the screen or all available tracks would collide after the resize.
     private func layoutTracks(at now: Int64, restyle: Bool) {
@@ -148,8 +193,10 @@ final class DanmakuView: UIView {
         active.removeAll(keepingCapacity: true)
         for var item in carried {
             if restyle {
-                item.text = styled(item.text.string)
-                item.textWidth = item.text.size().width
+                item.text = styled(item.rawText)
+                let size = item.text.size()
+                item.textWidth = size.width
+                item.textImage = rasterized(item.text, size: size)
                 item.width = totalWidth(textWidth: item.textWidth, badge: item.badge)
             }
             let left = x(item, now)
@@ -167,18 +214,80 @@ final class DanmakuView: UIView {
         }
     }
 
-    /// Negative stroke width draws fill and outline in one pass. Bitmap emoji only receive the
-    /// fill attributes. Prepare these runs on emission or a settings change, not on every frame.
-    private func styled(_ text: String) -> NSAttributedString {
-        let result = NSMutableAttributedString(string: text, attributes: textAttributes)
-        if settings.effect == DanmakuPrefs.effectStroke {
-            result.addAttributes([.strokeWidth: -max(1, font.pointSize / 14), .strokeColor: UIColor.black.withAlphaComponent(textOpacity)],
-                                 range: NSRange(location: 0, length: result.length))
-            for emoji in DanmakuEmoji.emojiRanges(in: text) {
-                result.removeAttribute(.strokeWidth, range: NSRange(emoji, in: text))
+    /// Negative stroke width draws fill and outline in one pass. Official CDN emoji attachments and
+    /// Unicode bitmap emoji only receive the fill/shadow attributes. Prepare these runs on emission
+    /// or a settings change, not on every frame.
+    private func styled(_ rawText: String) -> NSAttributedString {
+        let segments = DanmakuEmoji.tokenize(rawText) { emojiPack.imageName(for: $0) }
+        let result = NSMutableAttributedString()
+        let iconSize = font.pointSize * 1.15
+        let iconY = (font.capHeight - iconSize) / 2
+        let strokeAttrs: [NSAttributedString.Key: Any]? = settings.effect == DanmakuPrefs.effectStroke
+            ? [.strokeWidth: -max(1, font.pointSize / 14), .strokeColor: UIColor.black.withAlphaComponent(textOpacity)]
+            : nil
+
+        for segment in segments {
+            switch segment {
+            case .text(let run):
+                result.append(styledTextRun(run, strokeAttrs: strokeAttrs))
+            case .image(let imageName, let code):
+                if let image = emojiAttachmentImage(imageName, iconSize: iconSize) {
+                    let attachment = NSTextAttachment()
+                    attachment.image = image
+                    attachment.bounds = CGRect(x: 0, y: iconY, width: image.size.width, height: iconSize)
+                    let token = NSMutableAttributedString(attachment: attachment)
+                    token.addAttributes(textAttributes, range: NSRange(location: 0, length: token.length))
+                    result.append(token)
+                } else {
+                    result.append(styledTextRun(DanmakuEmoji.display("[\(code)]"), strokeAttrs: strokeAttrs))
+                }
             }
         }
         return result
+    }
+
+    // Rasterize only admitted comments. Very long labels keep the direct drawing path
+    // so a single incoming string cannot allocate an unbounded bitmap.
+    private func rasterized(_ text: NSAttributedString, size: CGSize) -> UIImage? {
+        let inset = textInset
+        let canvas = CGSize(width: ceil(size.width) + 2 * inset, height: ceil(size.height) + 2 * inset)
+        let scale = max(1, traitCollection.displayScale)
+        let width = ceil(canvas.width * scale)
+        let height = ceil(canvas.height * scale)
+        guard width <= 4096, height <= 4096, width * height <= 512 * 1024 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        format.preferredRange = .standard
+        return UIGraphicsImageRenderer(size: canvas, format: format).image { _ in
+            text.draw(at: CGPoint(x: inset, y: inset))
+        }
+    }
+
+    private func styledTextRun(_ run: String, strokeAttrs: [NSAttributedString.Key: Any]?) -> NSAttributedString {
+        let piece = NSMutableAttributedString(string: run, attributes: textAttributes)
+        if let strokeAttrs {
+            piece.addAttributes(strokeAttrs, range: NSRange(location: 0, length: piece.length))
+            for emoji in DanmakuEmoji.emojiRanges(in: run) {
+                piece.removeAttribute(.strokeWidth, range: NSRange(emoji, in: run))
+            }
+        }
+        return piece
+    }
+
+    /// Renders one official CDN PNG icon scaled to the current font size and opacity, cached until style changes.
+    private func emojiAttachmentImage(_ imageName: String, iconSize: CGFloat) -> UIImage? {
+        if let cached = emojiImages[imageName] { return cached }
+        guard let data = emojiPack.pngData(for: imageName), let source = UIImage(data: data) else { return nil }
+        let pad = max(1, font.pointSize * 0.06)
+        let size = CGSize(width: iconSize + pad * 2, height: iconSize)
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = false
+        let rendered = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            source.draw(in: CGRect(x: pad, y: 0, width: iconSize, height: iconSize),
+                        blendMode: .normal, alpha: textOpacity)
+        }
+        emojiImages[imageName] = rendered
+        return rendered
     }
 
     private func totalWidth(textWidth: CGFloat, badge: String?) -> CGFloat {
@@ -203,7 +312,9 @@ final class DanmakuView: UIView {
             let earliest = max(earliestAnchorMs, now - Int64(crossMs))
             let frame = loader.read(fromMs: lastEmitMs, toMs: now, lateFromMs: earliest, previousCount: bufferedCount)
             bufferedCount = frame.count
-            for comment in frame.comments { emit(comment, at: now) }
+            for comment in frame.comments {
+                emit(rawText: comment.text, anchorMs: comment.offsetMs, diggCount: comment.diggCount, at: now)
+            }
             lastEmitMs = now
             if wasVisible || !active.isEmpty { setNeedsDisplay() }
         }
@@ -214,12 +325,14 @@ final class DanmakuView: UIView {
         }
     }
 
-    private func emit(_ comment: OfficialComment, at now: Int64) {
-        let text = styled(DanmakuEmoji.display(comment.text))
-        let textWidth = text.size().width
-        let badge = DanmakuBadge.label(comment.diggCount)
+    private func emit(rawText: String, anchorMs: Int64, diggCount: Int, at now: Int64) {
+        guard !DanmakuPrefs.isBlocked(rawText, words: settings.blockedWords) else { return }
+        let text = styled(rawText)
+        let size = text.size()
+        let textWidth = size.width
+        let badge = DanmakuBadge.label(diggCount)
         let width = totalWidth(textWidth: textWidth, badge: badge)
-        let left = DanmakuLayout.left(width: bounds.width, positionMs: now, anchorMs: comment.offsetMs, crossingMs: crossMs)
+        let left = DanmakuLayout.left(width: bounds.width, positionMs: now, anchorMs: anchorMs, crossingMs: crossMs)
         for offset in 0..<tracks {
             let track = (nextTrack + offset) % tracks
             let collides = active.contains { item in
@@ -228,8 +341,9 @@ final class DanmakuView: UIView {
                 return otherLeft < left + width + minimumGap && left < otherLeft + item.width + minimumGap
             }
             guard !collides else { continue }
-            active.append(Active(text: text, badge: badge, textWidth: textWidth,
-                                 width: width, track: track, anchorMs: comment.offsetMs))
+            active.append(Active(rawText: rawText, text: text, textImage: rasterized(text, size: size),
+                                 badge: badge, textWidth: textWidth,
+                                 width: width, track: track, anchorMs: anchorMs))
             nextTrack = (track + 1) % tracks
             return
         }
@@ -243,7 +357,11 @@ final class DanmakuView: UIView {
             // NSAttributedString.draw(at:) takes the top left of its line, including the first row at y = 0.
             let top = CGFloat(item.track) * pitch
             let origin = CGPoint(x: left, y: top)
-            item.text.draw(at: origin)
+            if let image = item.textImage {
+                image.draw(at: CGPoint(x: left - textInset, y: top - textInset))
+            } else {
+                item.text.draw(at: origin)
+            }
             if let badge = item.badge {
                 let image = badgeImage(badge)
                 let badgeOrigin = CGPoint(x: left + item.textWidth + badgeGap, y: top + (font.lineHeight - image.size.height) / 2)

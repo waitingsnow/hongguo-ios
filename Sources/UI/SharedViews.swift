@@ -127,6 +127,8 @@ extension Font {
 struct FollowDramaButton: View {
     let seriesID: String
     let selected: Bool
+    var pending = false
+    var deviceOnly = true
     let action: () -> Void
     @Environment(\.discussionSeriesFavoriteCount) private var seriesFavoriteCount
 
@@ -136,9 +138,9 @@ struct FollowDramaButton: View {
             InteractionButtonIcon(symbol: AppSymbol.favorite(selected), count: count)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(selected ? "已追" : "追剧")
+        .accessibilityLabel(pending ? "核对收藏状态" : (selected ? "已追" : "追剧"))
         .accessibilityValue(count.map { "\($0) 人收藏" } ?? "暂未取得收藏数")
-        .accessibilityHint(selected ? "取消本机收藏" : "添加本机收藏")
+        .accessibilityHint(pending ? "重新获取收藏状态" : ((selected ? "取消" : "添加") + (deviceOnly ? "本机收藏" : "收藏")))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -149,13 +151,15 @@ struct InteractionButtonIcon: View {
     let count: Int?
     var lowerBound = false
 
+    var countText: String { count.map { Self.countLabel($0) + (lowerBound ? "+" : "") } ?? "—" }
+
     var body: some View {
         Image(systemName: symbol)
             .font(.system(size: 20, weight: .semibold))
             .offset(x: -3, y: -2)
             .frame(width: Self.buttonSize, height: Self.buttonSize)
             .overlay(alignment: .bottomTrailing) {
-                Text(verbatim: count.map { Self.countLabel($0) + (lowerBound ? "+" : "") } ?? "—")
+                Text(verbatim: countText)
                     .font(.system(size: 9, weight: .bold).monospacedDigit())
                     .lineLimit(1).minimumScaleFactor(0.8)
                     .padding(.horizontal, 2).padding(.vertical, 1)
@@ -193,6 +197,7 @@ struct PlaybackEpisodeStrip: View {
     let detail: String
     var symbol = "rectangle.stack"
     var chevron = "chevron.up"
+    var progress: Double? = nil
 
     var body: some View {
         HStack(spacing: 10) {
@@ -204,7 +209,20 @@ struct PlaybackEpisodeStrip: View {
             Image(systemName: chevron).font(.caption.weight(.semibold))
         }
         .foregroundStyle(.white).padding(.horizontal, 14).frame(minHeight: 44)
-        .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 10))
+        .background {
+            RoundedRectangle(cornerRadius: 10).fill(.white.opacity(0.13))
+                .overlay {
+                    if let progress {
+                        GeometryReader { bar in
+                            LinearGradient(colors: [Color(hex: 0xC94426).opacity(0.55), Color(hex: 0xFF805F).opacity(0.74)],
+                                           startPoint: .leading, endPoint: .trailing)
+                                .frame(width: bar.size.width * CGFloat(min(max(progress, 0), 1)))
+                                .animation(.linear(duration: 0.5), value: progress)
+                        }.allowsHitTesting(false).accessibilityHidden(true)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
         .contentShape(Rectangle())
     }
 }
@@ -365,6 +383,13 @@ struct HeaderIcon: View {
 }
 
 extension View {
+    func navigationDestination<Item: Hashable, Destination: View>(
+        forItem item: Binding<Item?>,
+        @ViewBuilder destination: @escaping (Item) -> Destination
+    ) -> some View {
+        navigationDestination(item: item, destination: destination)
+    }
+
     func appBackground(_ theme: ThemeColors, pageOwnsBarBackground: Bool = false) -> some View {
         background(theme.background.ignoresSafeArea())
             .toolbarBackground(theme.background, for: .navigationBar)
@@ -377,5 +402,48 @@ extension View {
     /// Tab roots draw their own header; a zero-height inset keeps scrolled content from showing under the status bar.
     func tabRoot(_ theme: ThemeColors) -> some View {
         self.toolbar(.hidden, for: .navigationBar).safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 0).background(theme.background) }
+    }
+}
+
+/// Wrapping horizontal chip layout used by danmaku blocklist and search history.
+struct WrapFlowLayout: Layout {
+    var spacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var maxLineWidth: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                maxLineWidth = max(maxLineWidth, x - spacing)
+                x = 0
+                y += lineHeight + spacing
+                lineHeight = 0
+            }
+            x += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        maxLineWidth = max(maxLineWidth, max(0, x - spacing))
+        return CGSize(width: proposal.width ?? maxLineWidth, height: y + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var lineHeight: CGFloat = 0
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += lineHeight + spacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
     }
 }

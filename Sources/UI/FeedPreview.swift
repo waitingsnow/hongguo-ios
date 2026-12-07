@@ -33,9 +33,10 @@ final class FeedPreview: ObservableObject {
     @Published private(set) var ended = false
     @Published private(set) var failed = false
     @Published private(set) var awaitingHandoff = false
-    private var pendingPresentation: ((PlaybackRequest) -> Void)?
+    private var pendingPresentation: (present: (PlaybackRequest) -> Void, onFailure: () -> Void)?
     @Published private(set) var holding = false
     @Published private(set) var speedLocked = false
+    @Published private(set) var progress: Double = 0
     private var episode: OpenEpisode?
     @Published private(set) var detail: DramaDetail?
     private let library: LibraryStore
@@ -123,16 +124,30 @@ final class FeedPreview: ObservableObject {
                 self.detail = episode.detail
                 try await self.install(episode.item, startAt: self.savedPosition(for: episode.detail), ticket: ticket)
                 guard self.ticket == ticket, !Task.isCancelled else { return }
-                if let present = self.pendingPresentation, let request = self.handoff(index: 0) { present(request) }
+                self.task = nil
+                if let pending = self.pendingPresentation {
+                    if let request = self.handoff(index: 0) {
+                        pending.present(request)
+                    } else {
+                        self.pendingPresentation = nil
+                        self.awaitingHandoff = false
+                        pending.onFailure()
+                    }
+                }
             } catch {
                 guard let self, self.ticket == ticket, !Task.isCancelled else { return }
-                let present = self.pendingPresentation
+                self.task = nil
+                let pending = self.pendingPresentation
                 self.pendingPresentation = nil
                 self.awaitingHandoff = false
                 self.failed = true
                 if self.detail == nil { self.detail = DramaDetails.cached(drama.id)?.detail }
-                if let present, let detail = self.detail, !detail.episodes.isEmpty {
-                    present(PlaybackRequest(detail: detail, index: 0, position: self.savedPosition(for: detail), recordsLocalHistory: true))
+                if let pending {
+                    if let detail = self.detail, !detail.episodes.isEmpty {
+                        pending.present(PlaybackRequest(detail: detail, index: 0, position: self.savedPosition(for: detail), recordsLocalHistory: true))
+                    } else {
+                        pending.onFailure()
+                    }
                 }
             }
         }
@@ -166,11 +181,26 @@ final class FeedPreview: ObservableObject {
         observations.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in guard let self, self.ticket == ticket else { return }; self.schedule() }
         })
-        periodic = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
-            Task { @MainActor in guard let self, self.ticket == ticket else { return }; self.schedule() }
+        periodic = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in
+            let seconds = time.seconds
+            Task { @MainActor in
+                guard let self, self.ticket == ticket else { return }
+                let duration = self.duration
+                if !self.ended, !self.restoringPosition, seconds.isFinite, duration > 0 {
+                    let fraction = min(max(seconds / duration, 0), 1)
+                    if self.progress != fraction { self.progress = fraction }
+                }
+                self.schedule()
+            }
         }
         endObserver = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            Task { @MainActor in guard let self, self.ticket == ticket else { return }; self.holding = false; self.ended = true; self.paused = true }
+            Task { @MainActor in
+                guard let self, self.ticket == ticket else { return }
+                self.progress = 1
+                self.holding = false
+                self.ended = true
+                self.paused = true
+            }
         }
         restoringPosition = startAt > 0.5
         self.player = player
@@ -236,12 +266,15 @@ final class FeedPreview: ObservableObject {
         return request
     }
 
-    func requestHandoff(index: Int, present: @escaping (PlaybackRequest) -> Void) {
-        if let request = handoff(index: index) { present(request) }
-        else if index == 0, task != nil, !failed {
-            pendingPresentation = present
-            awaitingHandoff = true
+    func requestHandoff(index: Int, present: @escaping (PlaybackRequest) -> Void, onFailure: @escaping () -> Void) -> Bool {
+        if let request = handoff(index: index) {
+            present(request)
+            return true
         }
+        guard index == 0, task != nil, !failed else { return false }
+        pendingPresentation = (present, onFailure)
+        awaitingHandoff = true
+        return true
     }
 
     func beginHold() {
@@ -291,7 +324,7 @@ final class FeedPreview: ObservableObject {
         if let periodic { player?.removeTimeObserver(periodic) }; periodic = nil
         if !keepPlaying { player?.pause(); player?.replaceCurrentItem(with: nil) }
         player = nil; episode = nil; detail = nil; dramaID = nil; videoSize = .zero; rendered = false; paused = false
-        ended = false; failed = false; holding = false; speedLocked = false; restoringPosition = false
+        ended = false; failed = false; holding = false; speedLocked = false; restoringPosition = false; progress = 0
     }
     func stop() {
         selectionTask?.cancel(); selectionTask = nil; isScrolling = false
