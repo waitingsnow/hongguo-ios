@@ -1,6 +1,7 @@
 # 项目约定
 
-- iOS 源码托管于 `waitingsnow/hongguo-ios`。Android 参考仓库为 `OOIUa/hongguo-android`。Git 作者和提交者统一使用 `OOIUa <79910828+OOIUa@users.noreply.github.com>`。
+- iOS 源码托管于 `waitingsnow/hongguo-ios`，上游为 `OOIUa/hongguo-ios`。Android 参考仓库为 `OOIUa/hongguo-android`。
+- 自己编写的提交，Git 作者和提交者均使用 `waitingsnow <5812318+waitingsnow@users.noreply.github.com>`。用 `git cherry-pick` 拣选上游提交时保留原作者的姓名和邮箱，由 `waitingsnow` 作为提交者。两种情况都使用 `waitingsnow` 在 GitHub 登记的 SSH 签名密钥签名。
 - IPA 仅在本地构建、校验和签名。不要将 IPA 加入 Git 或发布到 GitHub Releases，也不要同步在线安装源。维护者真机安装沿用已配置的自动签名流程，见 `RELEASING.md`。保留既有签名身份和 Bundle ID，不提交证书、描述文件、私钥或个人数据。
 - `Configuration/Release.json` 维护版本、递增的 build、最低系统版本和更新说明。源码在 `Sources/`，最低 iOS 17。用 `scripts/generate_project.py` 生成工程，`scripts/build-unsigned.sh` 以关闭签名的方式生成设备包并调用 `scripts/verify-ipa.py` 校验。`build/`、`dist/` 与 `local/` 仅供本机使用。
 - 兼容 iPhone Duo（外屏 466×678pt、内屏 669×951pt）。须用 `minimumBuildSDK` 指定的 iOS 27.1 或更新 SDK 构建，布局按宽度自适应。
