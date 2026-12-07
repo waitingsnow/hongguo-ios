@@ -30,8 +30,14 @@ import CoreVideo
                 requested = episode.id
                 seriesID = detail.drama.id
             }
-            let track = try await api.track(episodeID: requested, seriesID: seriesID)
-            print("playback_trace=\(await api.lastPlaybackTrace)")
+            let track: VideoTrack
+            do {
+                track = try await api.track(episodeID: requested, seriesID: seriesID)
+            } catch {
+                print("playback_trace=\(await api.lastPlaybackTrace)")
+                throw error
+            }
+            print("playback_trace=\(await api.lastPlaybackTrace) quality=\(track.definition)")
             stage = "range-index"
             let source = try await ProgressiveSource.open(track: track, episodeID: requested, cache: ProgressiveCache(root: cacheRoot))
             playback = await ProgressivePlayback.make(source: source)

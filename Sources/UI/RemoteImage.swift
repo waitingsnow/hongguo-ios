@@ -9,6 +9,24 @@ enum ImageLoading {
         ImagePipeline.shared = ImagePipeline(configuration: configuration)
     }
 
+    /// Bytes of original image data in this app's Nuke disk cache. Pending writes are flushed first so the size is current.
+    static func diskCacheBytes() async -> Int64 {
+        await Task.detached(priority: .utility) {
+            guard let cache = ImagePipeline.shared.configuration.dataCache as? DataCache else { return Int64(0) }
+            cache.flush()
+            return Int64(max(0, cache.totalSize))
+        }.value
+    }
+
+    /// Empties the decoded-image memory cache and this app's own Nuke disk cache, and waits until the files are gone.
+    static func clearCaches() async {
+        await Task.detached(priority: .utility) {
+            let pipeline = ImagePipeline.shared
+            pipeline.cache.removeAll()
+            (pipeline.configuration.dataCache as? DataCache)?.flush()
+        }.value
+    }
+
     static func request(_ address: String, priority: ImageRequest.Priority = .normal) -> ImageRequest? {
         guard let url = URL(string: address), url.scheme == "https" || url.scheme == "http", url.host != nil else { return nil }
         var request = ImageRequest(url: url, priority: priority)

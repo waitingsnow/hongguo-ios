@@ -20,6 +20,7 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     private var pip: AVPictureInPictureController?
     private var playerSubscription: AnyCancellable?
     private var playIDSubscription: AnyCancellable?
+    private var automaticPiPSubscription: AnyCancellable?
     private weak var session: PlayerSession?
 
     override init() {
@@ -47,9 +48,10 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
         playerSubscription = session.$player.sink { [weak self] player in self?.view.setPlayer(player) }
         guard pip == nil, pipSupported, let controller = AVPictureInPictureController(playerLayer: view.playerLayer) else { return }
         controller.delegate = self
-        // Leaving the app while an episode plays continues it in the small window. Users can turn this off in
-        // the system's 画中画 settings.
-        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        // Leaving the app while an episode plays continues it in the small window when 设置 allows it.
+        automaticPiPSubscription = session.app.$automaticPictureInPicture.sink { [weak controller] enabled in
+            controller?.canStartPictureInPictureAutomaticallyFromInline = enabled
+        }
         pip = controller
     }
 
@@ -63,7 +65,7 @@ final class PlayerSurface: NSObject, ObservableObject, AVPictureInPictureControl
     func unbind() {
         pip?.stopPictureInPicture()
         pip?.delegate = nil; pip = nil
-        playerSubscription = nil; playIDSubscription = nil
+        playerSubscription = nil; playIDSubscription = nil; automaticPiPSubscription = nil
         view.onReadinessChange = nil
         view.setPlayer(nil)
         heldFrame = nil; displayedPlayID = nil

@@ -9,6 +9,7 @@ struct DanmakuFrameChecks {
         checkScrolling()
         checkReducedMotion()
         checkDuplicatePlaybackEvents()
+        checkSettingsDriveTheSurface()
     }
 
     @MainActor
@@ -48,7 +49,7 @@ struct DanmakuFrameChecks {
         precondition(before.timed.map(\.text) == ["early"] && before.timed.first?.x == 270)
         precondition(before.commentX.map { abs($0 - 224.8) < 0.001 } == true)
 
-        let fast = CommentDanmakuPreference.ScrollSpeed.fast.multiplier
+        let fast = 1.35
         let paused = renderer.draw(media: 1.125, host: 1.125, rate: 0, playing: false)
         let waiting = renderer.draw(media: 1.125, host: 121.125, rate: 2, speed: fast, playing: false)
         let invalid = renderer.draw(media: .nan, host: 122, rate: 2, speed: fast)
@@ -145,5 +146,52 @@ struct DanmakuFrameChecks {
         _ = renderer.draw(media: 0.0625, host: 125.5625)
         precondition(renderer.draw(media: 0.125, host: 125.625).timed.map(\.text) == ["early"])
         print("PASS notifications: duplicate item and same-position events preserve paused frames; a real seek and equal-position item replacement still reset")
+    }
+
+    @MainActor
+    private static func checkSettingsDriveTheSurface() {
+        let standard = DanmakuStyle(DanmakuSettings())
+        precondition(abs(standard.fontSize - 15.2) < 0.001 && standard.speed == 1 && standard.opacity == 0.75
+                     && standard.effect == DanmakuPrefs.effectStroke, "Default settings must keep the standard look")
+        var changed = DanmakuSettings()
+        changed.font = 4; changed.speed = 4; changed.opacity = 25; changed.effect = DanmakuPrefs.effectShadow
+        let loud = DanmakuStyle(changed)
+        precondition(loud.fontSize > standard.fontSize && loud.speed > standard.speed && loud.opacity == 0.25
+                     && loud.effect == DanmakuPrefs.effectShadow, "Font, speed, opacity and effect must reach the style")
+        var sparse = DanmakuSettings()
+        sparse.density = 0
+        precondition(DanmakuStyle(sparse).laneHeight > standard.laneHeight && DanmakuStyle(sparse).gap > standard.gap)
+        var wide = DanmakuSettings()
+        wide.coverage = DanmakuPrefs.coverageLabels.count - 1
+        precondition(DanmakuStyle(wide).laneCount(reference: 600, room: 600) > standard.laneCount(reference: 600, room: 600),
+                     "A larger share of the picture must give more lanes")
+        precondition(standard.laneCount(reference: 600, room: 92) < standard.laneCount(reference: 600, room: 600),
+                     "The free room above the picture must cap the band")
+        precondition(standard.laneCount(reference: 0, room: 0) == 1, "The band keeps at least one lane")
+
+        let items = EpisodeDanmakuPage(DanmakuPage(items: (0..<8).map { Danmaku(id: "lane-\($0)", text: "line \($0)", offsetMs: 0) }),
+                                       previousCursor: nil).items
+        func labels(laneCount: Int) -> [TimedDanmakuTimeline.Label] {
+            let clock = DanmakuPlaybackClock()
+            let timeline = TimedDanmakuTimeline()
+            var last: [TimedDanmakuTimeline.Label] = []
+            for second in [0.0, 0.5, 1.0] {
+                let playback = clock.frame(mediaTime: second, hostTime: second, rate: 1, speed: 1, playing: true)
+                last = timeline.frame(items: items, playback: playback, width: 300, fontSize: 15, laneCount: laneCount,
+                                      gap: 24, reduceMotion: false) { _ in 44 }
+            }
+            return last
+        }
+        for count in [1, 3, 5] {
+            let shown = labels(laneCount: count)
+            precondition(shown.count == count && Set(shown.map(\.lane)) == Set(0..<count),
+                         "\(count) lanes must carry \(count) simultaneous labels, got \(shown.map(\.lane))")
+        }
+        let clock = DanmakuPlaybackClock()
+        let playback = clock.frame(mediaTime: 0, hostTime: 0, rate: 1, speed: 1, playing: true)
+        precondition(Set(CommentDanmaku.placements(at: playback, commentCount: 8, reduceMotion: false, laneLimit: 5).map(\.lane)).count <= 5
+                     && CommentDanmaku.placements(at: playback, commentCount: 8, reduceMotion: false).map(\.lane).allSatisfy { $0 < 3 },
+                     "Comment fallback must honor the lane limit and keep three lanes by default")
+        print("PASS settings: font, speed, opacity, effect, density and share of the picture reach the lane count, timeline and comment fallback")
     }
 }

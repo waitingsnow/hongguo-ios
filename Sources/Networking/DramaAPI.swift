@@ -108,7 +108,7 @@ actor DramaAPI {
     private var seenByDiscovery: [String: [String]] = [:]
     private var searchCursors: [String: SearchCursor] = [:]
     private(set) var lastPlaybackTrace = ""
-    private var registrationFailedAt: Date?
+    private var registrationCooldown = PlaybackRegistration.Cooldown()
     private var successfulPlaybackIdentity: RegisteredIdentity?
     private var relatedCache: [String: [RelatedWork]] = [:]
     private var releaseCache: [String: String] = [:]
@@ -286,7 +286,10 @@ actor DramaAPI {
             guard !episodes.isEmpty else { throw HGError.message("暂未取得分集列表") }
             let updated = Drama(id: drama.id, title: firstText(video["series_title"], drama.title), coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)), summary: intro.isEmpty ? drama.summary : intro, episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])))
             let result = DramaDetail(drama: updated, episodes: episodes, cast: castMembers(video),
-                                     favoriteCount: ProtocolJSON.nonnegativeCount(video["followed_cnt"]))
+                                     favoriteCount: ProtocolJSON.nonnegativeCount(video["followed_cnt"]),
+                                     hotScore: max(0, ProtocolJSON.int64(video["hot_score"])),
+                                     heatText: Self.heatText(from: video),
+                                     favorites: max(0, ProtocolJSON.int64(video["followed_cnt"])))
             cacheDetail(result)
             return result
         } catch {
@@ -346,7 +349,8 @@ actor DramaAPI {
         throw failure
     }
 
-    /// `quality`: the highest row at or below that size is preferred, falling back to the nearest available one.
+    /// `quality`: nil or `.automatic` keeps the automatic ladder choice. Otherwise the row nearest the target short side
+    /// wins, an equally near pair resolves to the higher one, and the same size prefers H.264 over HEVC.
     func track(episodeID: String, seriesID: String? = nil, quality: VideoQuality? = nil) async throws -> VideoTrack {
         guard ProtocolJSON.identifier(episodeID) != nil else { throw HGError.message("分集编号无效") }
         // device_level=3 makes the server ship some episodes' 360P–720P as undecodable bytevc2, leaving only
@@ -362,14 +366,19 @@ actor DramaAPI {
         return try await Self.withPlaybackBudget(Self.playbackBudget) {
             try await self.playbackTrack(
                 identity: { try await self.freshPlaybackIdentity() },
-                tabV5: { try await self.readTabPlaybackV5(episodeID: episodeID, identity: $0) },
-                mobile: { try await self.readMobilePlayback(episodeID: episodeID, identity: $0) },
-                single: { try await self.readSinglePlayback(episodeID: episodeID, identity: $0) },
+                singleTab: { identity in try await self.readTabPlaybackV5(episodeID: episodeID, identity: identity, single: true) },
+                singleV5: { identity in try await self.readSingleV5(episodeID: episodeID, identity: identity) },
+                tabV5: { identity in try await self.readTabPlaybackV5(episodeID: episodeID, identity: identity, single: false) },
+                mobile: { identity in try await self.readMobilePlayback(episodeID: episodeID, identity: identity, route: .player) },
+                legacyMulti: { identity in try await self.readMobilePlayback(episodeID: episodeID, identity: identity, route: .legacy) },
+                single: { identity in try await self.readSinglePlayback(episodeID: episodeID, identity: identity) },
                 publicEpisode: publicEpisode,
-                read: { try await self.readPlaybackRoute($0, episodeID: episodeID, body: body, identity: $1) },
-                use: {
-                    guard !$0.isEmpty else { throw HGError.message("服务暂未返回当前分集片源") }
-                    return try await self.modelTrack($0, quality: quality)
+                read: { route, identity in
+                    try await self.readPlaybackRoute(route, episodeID: episodeID, body: body, identity: identity)
+                },
+                use: { model in
+                    guard !model.isEmpty else { throw HGError.message("服务暂未返回当前分集片源") }
+                    return try await self.modelTrack(model, quality: quality)
                 })
         }
     }
@@ -529,25 +538,38 @@ actor DramaAPI {
 
     /// `acceptUndeclared`: rows whose encrypt_info carries no encrypt flag at all are taken as plain; the media index
     /// is checked separately before playback.
-    private func selectTrack(_ info: [String: Any], requireEncryption: Bool, minimumPixels: Int, quality: VideoQuality? = nil, acceptUndeclared: Bool = false) throws -> VideoTrack {
+    /// `preferred`: nil or `.automatic` picks H.264 first and the highest definition. A manual choice picks the row nearest
+    /// that short side, an equally near pair resolves to the higher one, and the same size prefers H.264 over HEVC.
+    private func selectTrack(_ info: [String: Any], requireEncryption: Bool, minimumPixels: Int, quality preferred: VideoQuality? = nil, acceptUndeclared: Bool = false) throws -> VideoTrack {
         let rawList = info["video_list"]
         let items = (rawList as? [Any] ?? Array(ProtocolJSON.dictionary(rawList).values)).map { ProtocolJSON.dictionary($0) }
-        let compatible = items.compactMap { item -> (item: [String: Any], rank: Int, pixels: Int, shortSide: Int, quality: String)? in
+        let wantPx = preferred?.shortSide ?? 0
+        let compatible = items.compactMap { item -> (item: [String: Any], rank: Int, pixels: Int, shortSide: Int, qualityPixels: Int, quality: String)? in
             let meta = ProtocolJSON.dictionary(item["video_meta"]), codec = firstText(item["codec_type"],meta["codec_type"]).lowercased()
             let rank = ["h264","avc","avc1"].contains(codec) ? 0 : ["hevc","h265","hvc1","hev1","bytevc1"].contains(codec) ? 1 : 2
             guard rank < 2 else { return nil }
             let quality = firstText(item["quality_desc"],item["definition"],meta["definition"],item["height"],item["vheight"])
-            let width = ProtocolJSON.integer(item["vwidth"] ?? item["width"] ?? meta["width"]), height = ProtocolJSON.integer(item["vheight"] ?? item["height"] ?? meta["height"])
-            let shortSide = width > 0 && height > 0 ? min(width,height) : 0
-            let pixels = shortSide > 0 ? shortSide : Int(quality.filter(\.isNumber)) ?? 0
-            return (item,rank,pixels,shortSide,quality)
+            let pairs: [(Int, Int)] = [
+                (ProtocolJSON.integer(item["vwidth"]), ProtocolJSON.integer(item["vheight"])),
+                (ProtocolJSON.integer(item["width"]), ProtocolJSON.integer(item["height"])),
+                (ProtocolJSON.integer(meta["vwidth"]), ProtocolJSON.integer(meta["vheight"])),
+                (ProtocolJSON.integer(meta["width"]), ProtocolJSON.integer(meta["height"])),
+            ]
+            let dimensions = pairs.first { $0.0 > 0 && $0.1 > 0 }
+            let shortSide = dimensions.map { min($0.0, $0.1) } ?? 0
+            let pixels = shortSide > 0 ? shortSide : PlaybackQuality.pixels(of: quality)
+            let explicitDef = firstText(item["definition"], meta["definition"], item["quality_desc"])
+            let parsedDef = explicitDef.range(of: "^[0-9]{2,5}p?$", options: [.regularExpression, .caseInsensitive]) != nil
+                ? PlaybackQuality.pixels(of: explicitDef) : 0
+            let qualityPixels = shortSide > 0 ? shortSide : parsedDef
+            return (item, rank, pixels, shortSide, qualityPixels, quality)
         }.sorted { a, b in
-            // With a quality preference, rows at or below it come first (largest first), then the smallest larger ones;
-            // the codec order applies within the same size.
-            if let limit = quality?.shortSide {
-                func order(_ pixels: Int) -> (Int, Int) { pixels > 0 && pixels <= limit ? (0, -pixels) : pixels > limit ? (1, pixels) : (2, 0) }
-                let x = order(a.pixels), y = order(b.pixels)
-                return x != y ? x < y : a.rank < b.rank
+            if wantPx > 0 {
+                let aDist = a.qualityPixels > 0 ? abs(a.qualityPixels - wantPx) : Int.max
+                let bDist = b.qualityPixels > 0 ? abs(b.qualityPixels - wantPx) : Int.max
+                if aDist != bDist { return aDist < bDist }
+                if a.qualityPixels != b.qualityPixels { return a.qualityPixels > b.qualityPixels }
+                return a.rank < b.rank
             }
             return a.rank == b.rank ? a.pixels > b.pixels : a.rank < b.rank
         }
@@ -594,13 +616,14 @@ actor DramaAPI {
         while detailOrder.count > 80 { let oldest = detailOrder.removeFirst(); detailCache.removeValue(forKey: oldest); detailExpiry.removeValue(forKey: oldest) }
     }
 
-    /// Fresh anonymous identity for an uncached or empty-response attempt; account devices stay separate.
+    /// Register only when no proven playback identity is available. Account devices stay separate.
     private func freshPlaybackIdentity() async throws -> RegisteredIdentity {
-        if let failed = registrationFailedAt, Date().timeIntervalSince(failed) < 10 { throw HGError.message("匿名播放设备注册失败，请稍后重试") }
-        do { let identity = try await PlaybackRegistration.register(session: session, playback: true); registrationFailedAt = nil; return identity }
+        try registrationCooldown.check()
+        do { return try await PlaybackRegistration.register(session: session, playback: true) }
         catch {
             try Task.checkCancellation()
-            if (error as? URLError)?.code != .cancelled, !(error is CancellationError) { registrationFailedAt = Date() }
+            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            registrationCooldown.record(error)
             throw error
         }
     }
@@ -608,14 +631,16 @@ actor DramaAPI {
     static let playbackHost = "api5-normal-sinfonlineb.fqnovel.com", playbackRetryHost = "api5-normal-hl.fqnovel.com"
     private static let tabVideoPath = "/reading/bookapi/video_tab/multi_video_model/v1/", postVideoPath = "/novel/player/multi_video_model/v1/"
 
-    /// Recover the preferred v5 endpoint before older routes (N3urda 6672b55 / LiuWQ0809 89169c0).
-    /// Reuse only proven anonymous identities; retain cancellation, route order and model-error precedence.
+    /// Keep one identity throughout a lookup, including empty responses and compatibility reads.
     func playbackTrack(routes: [PlaybackRoute] = DramaAPI.playbackRoutes, budget requestedBudget: TimeInterval = DramaAPI.playbackBudget,
                        now: @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                        pause: @escaping @Sendable () async throws -> Void = { try await Task.sleep(nanoseconds: 300_000_000) },
                        identity newIdentity: @escaping @Sendable () async throws -> RegisteredIdentity,
+                       singleTab: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
+                       singleV5: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        tabV5: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        mobile: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
+                       legacyMulti: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        single: (@Sendable (RegisteredIdentity) async throws -> PlaybackRead)? = nil,
                        publicEpisode: (@Sendable () async throws -> VideoTrack)? = nil,
                        read: @escaping @Sendable (PlaybackRoute, RegisteredIdentity) async throws -> PlaybackRead,
@@ -624,7 +649,8 @@ actor DramaAPI {
         try Task.checkCancellation()
         let budget = min(requestedBudget, (Self.playbackDeadline ?? .infinity) - ProcessInfo.processInfo.systemUptime)
         guard budget > 0 else { throw URLError(.timedOut) }
-        var identity: RegisteredIdentity
+        lastPlaybackTrace = ""
+        let identity: RegisteredIdentity
         if let cached = successfulPlaybackIdentity { identity = cached }
         else { identity = try await newIdentity() }
         var trace: [String] = []
@@ -658,6 +684,7 @@ actor DramaAPI {
             do {
                 reply = try await optionalRead(operation)
             } catch let cutoff as CompatibilityWindowEnded {
+                trace.append(label + "=budget")
                 throw cutoff
             } catch {
                 try checkStop(error, label: label)
@@ -694,40 +721,30 @@ actor DramaAPI {
             return (nil, false)
         }
 
+        // Core 1.1.9 tries video tab, single, dynamic and legacy, in that order.
+        // Visit each endpoint once before the older iOS readers.
+        let readers = [("A", singleTab, 1), ("V", singleV5, singleTab == nil ? 2 : 1),
+                       ("M", mobile, singleTab == nil ? 2 : 1), ("L", legacyMulti, 1),
+                       ("T", tabV5, 1), ("S", single, mobile == nil ? 2 : 1)]
         do {
-            if let tabV5, remaining > 0 {
-                let reply = try await attempt("T") { [identity] in try await tabV5(identity) }
-                if let track = reply.track { return track }
-            }
-            if let primary = mobile ?? single {
-                let label = mobile == nil ? "S" : "M"
-                let first = try await attempt(label) { [identity] in try await primary(identity) }
-                if let track = first.track { return track }
-                if first.empty, remaining > 0 {
-                    try await optionalRead(pause)
-                    let retry = try await attempt(label) { [identity] in try await primary(identity) }
-                    if let track = retry.track { return track }
+            for (label, reader, attempts) in readers {
+                guard let reader else { continue }
+                for number in 1...attempts {
+                    guard remaining > 0 else { break }
+                    let reply = try await attempt(label) { [identity] in try await reader(identity) }
+                    if let track = reply.track { return track }
+                    guard reply.empty, number < attempts, remaining > 0 else { break }
+                    do { try await optionalRead(pause) }
+                    catch let cutoff as CompatibilityWindowEnded { trace.append(label + "=budget"); throw cutoff }
                 }
-            }
-            if mobile != nil, let single, remaining > 0 {
-                let reply = try await attempt("S") { [identity] in try await single(identity) }
-                if let track = reply.track { return track }
             }
             for route in routes {
-                guard remaining > 0 else { break }
-                if route.renewsIdentity {
-                    do { identity = try await optionalRead(newIdentity); trace.append("new") }
-                    catch let cutoff as CompatibilityWindowEnded { throw cutoff }
-                    catch { try checkStop(error, label: "new"); hardFailure = error; trace.append("new=failed") }
-                }
                 guard remaining > 0 else { break }
                 let label = (route.post ? "P:" : "G:") + (route.host == Self.playbackHost ? "b" : "hl")
                 let reply = try await attempt(label) { [identity] in try await read(route, identity) }
                 if let track = reply.track { return track }
             }
-        } catch is CompatibilityWindowEnded {
-            trace.append("app=budget")
-        }
+        } catch is CompatibilityWindowEnded {}
 
         try Task.checkCancellation()
         guard remaining > 0 else { throw URLError(.timedOut) }
@@ -756,6 +773,7 @@ actor DramaAPI {
     }
 
     struct PlaybackRefusal: LocalizedError {
+        var retryAt: Date? = nil
         let errorDescription: String?
         let isBackoff: Bool
         init(http: Int) {
@@ -774,6 +792,11 @@ actor DramaAPI {
             isBackoff = false
             errorDescription = "播放服务要求验证，请在官方客户端完成"
         }
+        private init(deniedEpisode: Void) {
+            isBackoff = false
+            errorDescription = "播放服务未授权播放当前分集"
+        }
+        static var episodeDenied: PlaybackRefusal { PlaybackRefusal(deniedEpisode: ()) }
     }
 
     private static func checkPlaybackStop(_ error: Error) throws {
@@ -787,6 +810,8 @@ actor DramaAPI {
         try checkPlaybackBusinessRejection(reply)
     }
 
+    /// Outer and inner fields are both checked. Any explicit non-zero business status, an explicit denial or a
+    /// verification challenge stops the lookup; none of them permits another route.
     static func checkPlaybackBusinessRejection(_ reply: [String: Any]) throws {
         for fields in [reply, ProtocolJSON.dictionary(reply["data"])] {
             if ["captcha", "verify_center_decision_conf"].contains(where: { key in
@@ -794,9 +819,13 @@ actor DramaAPI {
                 if let text = value as? String { return !text.isEmpty }
                 return true
             }) { throw PlaybackRefusal() }
-        }
-        for key in ["code", "Code", "StatusCode"] {
-            if let code = Int(ProtocolJSON.text(reply[key])), code != 0 { throw PlaybackRefusal(code: code) }
+            for key in ["can_play", "has_permission"] {
+                let flag = ProtocolJSON.text(fields[key]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if flag == "false" || flag == "0" { throw PlaybackRefusal.episodeDenied }
+            }
+            for key in ["code", "Code", "StatusCode"] {
+                if let code = Int(ProtocolJSON.text(fields[key])), code != 0 { throw PlaybackRefusal(code: code) }
+            }
         }
     }
 
@@ -825,29 +854,39 @@ actor DramaAPI {
         return .model(ProtocolJSON.dictionary(ProtocolJSON.dictionary(ProtocolJSON.dictionary(response["data"])[episodeID])["video_model"]))
     }
 
-    /// video_tab 的 v5 无正文 GET。2026-11-20 起这是优先取源路径，失败后再走原有接口和官网回退。
-    private func readTabPlaybackV5(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
+    private func readSingleV5(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
+        let (request, body) = try await Self.singleV5Request(episodeID: episodeID, identity: identity,
+            signer: signer, now: Int64(Date().timeIntervalSince1970 * 1000))
+        let data = try await fetch(url: request.url, body: body, headers: request.headers, timeout: 8, playback: true)
+        return try Self.singlePlaybackRead(data, episodeID: episodeID)
+    }
+
+    /// video_tab 的 v5 无正文 GET。`single` 读取单集 video tab，否则读取多集 video tab。
+    private func readTabPlaybackV5(episodeID: String, identity: RegisteredIdentity, single: Bool) async throws -> PlaybackRead {
         let device = Self.mobileDevice(identity)
-        let signed = try await signer.signedPlaybackGetV5(baseURL: Self.videoTabV5URL,
-            query: try Self.videoTabV5Query(identity, episodeID: episodeID), device: device,
+        let signed = try await signer.signedPlaybackGetV5(baseURL: single ? Self.singleTabURL : Self.videoTabV5URL,
+            query: try Self.videoTabV5Query(identity, episodeID: episodeID, single: single), device: device,
             now: Int64(Date().timeIntervalSince1970 * 1000))
         var headers = signed.headers
         headers["User-Agent"] = Self.videoTabV5UserAgent
         headers["Accept"] = "application/json"
         let data = try await fetch(url: signed.url, body: nil, headers: headers, timeout: 8, playback: true)
         guard !data.isEmpty else { return .empty }
+        if single {
+            return try Self.singleTabVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
+        }
         try Self.checkPlaybackBusinessRejection(data)
         return Self.tabVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
     }
 
-    private func readMobilePlayback(episodeID: String, identity: RegisteredIdentity) async throws -> PlaybackRead {
-        let body = try Self.mobileBody(episodeID: episodeID)
+    private func readMobilePlayback(episodeID: String, identity: RegisteredIdentity, route: MultiModelRoute) async throws -> PlaybackRead {
+        let body = try Self.mobileBody(episodeID: episodeID, route: route)
         let device = Self.mobileDevice(identity)
-        let signed = try await signer.signedPlaybackV5(baseURL: Self.mobileVideoURL,
+        let signed = try await signer.signedPlaybackV5(baseURL: route.url,
             query: device.keys.sorted().map { [$0, device[$0]!] }, body: body, device: device,
             now: Int64(Date().timeIntervalSince1970 * 1000))
         var headers = signed.headers
-        headers["User-Agent"] = "com.phoenix.read/73932 (Linux; U; Android 12; zh_CN_#Hans; PGT-AN10; Build/V417IR;tt-ok/3.12.13.20)"
+        headers["User-Agent"] = Self.mobileUserAgent
         headers["Accept"] = "application/json"; headers["Content-Type"] = "application/json; charset=utf-8"
         headers["Content-Encoding"] = "gzip"
         let data = try await fetch(url: signed.url, body: body, headers: headers, timeout: 8, playback: true)
@@ -871,9 +910,13 @@ actor DramaAPI {
                        "x-xs-from-web":"0", "sdk-version":"2"]
         headers.merge(try PlayerSign.headers(query: query, body: body, nowMs: now, deviceID: identity.deviceID)) { $1 }
         let data = try await fetch(url: url, body: body, headers: headers, timeout: 8, playback: true)
+        return try Self.singlePlaybackRead(data, episodeID: episodeID)
+    }
+
+    static func singlePlaybackRead(_ data: Data, episodeID: String) throws -> PlaybackRead {
+        try Task.checkCancellation()
         guard !data.isEmpty else { return .empty }
-        try Self.checkPlaybackBusinessRejection(data)
-        return Self.singleVideoModel(data).map { .model($0) } ?? .invalid
+        return try Self.singleTabVideoModel(data, episodeID: episodeID).map { .model($0) } ?? .invalid
     }
 
     static func singleBody(episodeID: String) throws -> Data {
@@ -899,10 +942,18 @@ actor DramaAPI {
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
-    /// `data.video_model` as an object, a JSON string or Base64 JSON, when `code` is 0; else nil.
+    /// Prefer the nested model. Only use the direct list if the nested field is missing or null.
     static func singleVideoModel(_ data: Data) -> [String: Any]? {
         guard let root = try? ProtocolJSON.object(data), ProtocolJSON.integer(root["code"] ?? root["Code"] ?? -1) == 0 else { return nil }
-        var raw = ProtocolJSON.dictionary(root["data"])["video_model"]
+        return singleVideoModel(ProtocolJSON.dictionary(root["data"]))
+    }
+
+    static func singleVideoModel(_ entry: [String: Any]) -> [String: Any]? {
+        var raw = entry["video_model"]
+        if raw == nil || raw is NSNull {
+            guard entry["video_list"] is [Any] || entry["video_list"] is [String: Any] else { return nil }
+            return entry
+        }
         if let text = raw as? String {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             let json = trimmed.hasPrefix("{") ? Data(trimmed.utf8) : Data(base64Encoded: trimmed)
@@ -912,9 +963,9 @@ actor DramaAPI {
         return model.isEmpty ? nil : model
     }
 
-    struct PlaybackRoute: Sendable, Equatable { let post: Bool; let host: String; let renewsIdentity: Bool }
-    static let playbackRoutes = [PlaybackRoute(post: false, host: playbackHost, renewsIdentity: false), PlaybackRoute(post: true, host: playbackHost, renewsIdentity: false),
-                                 PlaybackRoute(post: false, host: playbackHost, renewsIdentity: true), PlaybackRoute(post: true, host: playbackRetryHost, renewsIdentity: false)]
+    struct PlaybackRoute: Sendable, Equatable { let post: Bool; let host: String }
+    static let playbackRoutes = [PlaybackRoute(post: false, host: playbackHost), PlaybackRoute(post: true, host: playbackHost),
+                                 PlaybackRoute(post: true, host: playbackRetryHost)]
 
     /// The identity goes into both the query and the signature, and the signature covers the exact final query.
     private func signedPlaybackRequest(route: PlaybackRoute, episodeID: String, body: Data, identity: RegisteredIdentity) async throws -> SignedProtocolRequest {
@@ -1089,6 +1140,15 @@ actor DramaAPI {
             "cover":firstText(vdata["cover"],inner["series_cover"]),"series_intro":firstText(inner["series_intro"],vd["series_intro"])])
     }
     private func firstText(_ values: Any?...) -> String { values.map { ProtocolJSON.text($0) }.first { !$0.isEmpty } ?? "" }
+    /// 官方详情把热度文案放在 `series_sub_title_list`，例如「红果热度值8480万」。
+    static func heatText(from video: [String: Any]) -> String {
+        for item in ProtocolJSON.array(video["series_sub_title_list"]) {
+            guard let raw = item as? String else { continue }
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.contains("热度") { return trimmed }
+        }
+        return ""
+    }
     private func stripHTML(_ text: String) -> String { text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression) }
     private func cleanURL(_ value: String) -> String { value.replacingOccurrences(of: "\\/", with: "/").replacingOccurrences(of: "\\u002F", with: "/").replacingOccurrences(of: "\\u0026", with: "&").replacingOccurrences(of: "&amp;", with: "&") }
     private static func encode(_ value: String) -> String { value.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~")) ?? "" }

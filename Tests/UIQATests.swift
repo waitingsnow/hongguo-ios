@@ -323,7 +323,7 @@ final class HongguoQATests: XCTestCase {
                 library.tap()
                 openAndReturn(app.buttons["红果账号"], title: "我的账号", tab: library)
                 my.tap()
-                openAndReturn(app.buttons["my.settings"], title: "设置", tab: my)
+                openAndReturn(app.buttons["my.settings"], title: "软件设置", tab: my)
             }
         }
     }
@@ -395,18 +395,18 @@ final class HongguoQATests: XCTestCase {
         myTab.tap()
         let settings = app.buttons["my.settings"]
         settings.tap()
-        assertTabBarHidden(in: app, on: "设置")
-        let theme = app.staticTexts["主题样式"]
+        assertTabBarHidden(in: app, on: "软件设置")
+        let theme = app.buttons["settings.appearance"]
         XCTAssertTrue(theme.wait(for: \.isHittable, toEqual: true, timeout: 5))
         theme.tap()
-        let themeBar = app.navigationBars["主题样式"]
+        let themeBar = app.navigationBars["外观设置"]
         let themeBack = themeBar.buttons.firstMatch
         XCTAssertTrue(themeBack.wait(for: \.isHittable, toEqual: true, timeout: 5))
-        assertTabBarHidden(in: app, on: "主题样式")
-        let settingsBar = app.navigationBars["设置"]
+        assertTabBarHidden(in: app, on: "外观设置")
+        let settingsBar = app.navigationBars["软件设置"]
         let settingsBack = settingsBar.buttons.firstMatch
 
-        let introduction = app.staticTexts["选择喜欢的界面风格，点选后立即生效。收藏、历史与播放设置不受影响。"]
+        let introduction = app.staticTexts["三套主题都有浅色和深色。选择“跟随系统”后，会随系统自动切换。沉浸暗场的刷剧画面始终保持深色。"]
         XCTAssertTrue(introduction.waitForExistence(timeout: 5))
         let contentY = (introduction.frame.midY - app.frame.minY) / app.frame.height
         let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: contentY))
@@ -419,7 +419,7 @@ final class HongguoQATests: XCTestCase {
         XCTAssertTrue(settingsBack.wait(for: \.isHittable, toEqual: true, timeout: 5))
         XCTAssertFalse(themeBar.exists)
         XCTAssertFalse(settings.isHittable)
-        assertTabBarHidden(in: app, on: "设置")
+        assertTabBarHidden(in: app, on: "软件设置")
 
         swipeRight(in: app, from: 0)
         XCTAssertTrue(settings.wait(for: \.isHittable, toEqual: true, timeout: 5))
@@ -543,8 +543,8 @@ final class HongguoQATests: XCTestCase {
         capture("03-library")
         app.tabBars.buttons["我的"].tap(); capture("04-my")
         app.buttons["my.settings"].tap()
-        app.staticTexts["主题样式"].tap(); capture("05-theme-settings")
-        app.staticTexts["沉浸暗场"].tap()
+        app.buttons["settings.appearance"].tap(); capture("05-theme-settings")
+        app.buttons["theme.option.immersive"].tap()
         returnFromThemeSettings(in: app)
         app.tabBars.buttons["首页"].tap()
         let playFull = app.buttons["immersive_play_0"]
@@ -610,9 +610,9 @@ final class HongguoQATests: XCTestCase {
         capture("13-library-history")
         app.tabBars.buttons["我的"].tap()
         app.buttons["my.settings"].tap()
-        app.staticTexts["主题样式"].tap()
-        XCTAssertTrue(app.staticTexts["内容卡片"].waitForExistence(timeout: 5))
-        app.staticTexts["内容卡片"].tap()
+        app.buttons["settings.appearance"].tap()
+        XCTAssertTrue(app.buttons["theme.option.cards"].waitForExistence(timeout: 5))
+        app.buttons["theme.option.cards"].tap()
         returnFromThemeSettings(in: app)
         app.tabBars.buttons["首页"].tap()
         capture("14-cards-home")
@@ -1358,14 +1358,14 @@ final class HongguoQATests: XCTestCase {
         let done = openPlayerMore(in: app)
         XCTAssertTrue(scroll.waitForExistence(timeout: 5))
         reveal(font.buttons["大"])
-        XCTAssertEqual(font.buttons.allElementsBoundByIndex.map(\.label), ["小", "中", "大"])
+        XCTAssertEqual(font.buttons.allElementsBoundByIndex.map(\.label), ["极小", "小", "标准", "大", "特大"])
         let originalFont = try XCTUnwrap(font.buttons.allElementsBoundByIndex.first(where: \.isSelected)?.label)
         let newFont = originalFont == "大" ? "小" : "大"
         select(newFont, in: font)
         XCTAssertTrue(done.isHittable, "Font selection must keep the More panel open")
 
         reveal(speed.buttons["快"])
-        XCTAssertEqual(speed.buttons.allElementsBoundByIndex.map(\.label), ["慢", "标准", "快"])
+        XCTAssertEqual(speed.buttons.allElementsBoundByIndex.map(\.label), ["很慢", "慢", "标准", "快", "很快"])
         let originalSpeed = try XCTUnwrap(speed.buttons.allElementsBoundByIndex.first(where: \.isSelected)?.label)
         let newSpeed = originalSpeed == "快" ? "慢" : "快"
         select(newSpeed, in: speed)
@@ -1501,7 +1501,7 @@ final class HongguoQATests: XCTestCase {
     }
 
     private func returnFromThemeSettings(in app: XCUIApplication) {
-        for title in ["主题样式", "设置"] {
+        for title in ["外观设置", "软件设置"] {
             let back = app.navigationBars[title].buttons.firstMatch
             XCTAssertTrue(back.wait(for: \.isHittable, toEqual: true, timeout: 5))
             back.tap()

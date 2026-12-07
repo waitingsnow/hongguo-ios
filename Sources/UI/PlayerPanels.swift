@@ -4,12 +4,9 @@ import SwiftUI
 struct PlayerMorePanel: View {
     @ObservedObject private var session: PlayerSession
     @ObservedObject private var app: AppModel
-    @AppStorage(CommentDanmakuPreference.key) private var commentDanmaku = CommentDanmakuPreference.defaultValue
-    @AppStorage(CommentDanmakuPreference.fontSizeKey) private var danmakuFontSize: CommentDanmakuPreference.FontSize = .standard
-    @AppStorage(CommentDanmakuPreference.scrollSpeedKey) private var danmakuScrollSpeed: CommentDanmakuPreference.ScrollSpeed = .standard
 
     private let enterCleanScreen: () -> Void
-    private static let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 2]
+    private static let speeds = PlaybackSpeed.options
     private var colors: ThemeColors { app.appearance }
 
     init(session: PlayerSession, enterCleanScreen: @escaping () -> Void) {
@@ -52,23 +49,54 @@ struct PlayerMorePanel: View {
         }
     }
 
-    private var danmakuOptions: some View {
+    private func danmakuBinding<Value>(_ keyPath: WritableKeyPath<DanmakuSettings, Value>) -> Binding<Value> {
+        Binding(get: { app.danmaku[keyPath: keyPath] }, set: { value in
+            var next = app.danmaku
+            next[keyPath: keyPath] = value
+            app.setDanmaku(next)
+        })
+    }
+
+    private func danmakuPicker(_ title: String, labels: [String], selection: Binding<Int>, identifier: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            Text(title).foregroundStyle(colors.muted).accessibilityHidden(true)
+            Picker("弹幕\(title)", selection: selection) {
+                ForEach(labels.indices, id: \.self) { Text(labels[$0]).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier(identifier)
+        }
+    }
+
+    private var danmakuOptions: some View {
+        let opacity = Binding(get: { DanmakuPrefs.opacityIndex(app.danmaku.opacity) },
+                              set: { index in
+                                  var next = app.danmaku
+                                  next.opacity = DanmakuPrefs.opacitySteps[index]
+                                  app.setDanmaku(next)
+                              })
+        return VStack(alignment: .leading, spacing: 10) {
             Text("弹幕").font(.headline).accessibilityAddTraits(.isHeader)
-            Toggle("显示本集弹幕", isOn: $commentDanmaku)
+            Toggle("显示本集弹幕", isOn: Binding(get: { app.danmaku.enabled }, set: { app.setDanmakuEnabled($0) }))
                 .frame(minHeight: 44)
-            Text("字体大小").foregroundStyle(colors.muted).accessibilityHidden(true)
-            Picker("弹幕字体大小", selection: $danmakuFontSize) {
-                ForEach(CommentDanmakuPreference.FontSize.allCases) { size in Text(size.title).tag(size) }
+            Group {
+                danmakuPicker("屏幕占比", labels: DanmakuPrefs.coverageLabels, selection: danmakuBinding(\.coverage),
+                              identifier: "player.danmaku.coverage")
+                danmakuPicker("字体大小", labels: DanmakuPrefs.fontLabels, selection: danmakuBinding(\.font),
+                              identifier: "player.danmaku.fontSize")
+                danmakuPicker("不透明度", labels: DanmakuPrefs.opacityLabels, selection: opacity,
+                              identifier: "player.danmaku.opacity")
+                danmakuPicker("文字效果", labels: DanmakuPrefs.effectLabels, selection: danmakuBinding(\.effect),
+                              identifier: "player.danmaku.effect")
+                danmakuPicker("弹幕密度", labels: DanmakuPrefs.densityLabels, selection: danmakuBinding(\.density),
+                              identifier: "player.danmaku.density")
+                danmakuPicker("移动速度", labels: DanmakuPrefs.speedLabels, selection: danmakuBinding(\.speed),
+                              identifier: "player.danmaku.scrollSpeed")
+                Button("恢复默认设置") { app.setDanmaku(DanmakuSettings(enabled: app.danmaku.enabled)) }
+                    .font(.caption).foregroundStyle(colors.muted)
+                    .accessibilityIdentifier("player.danmaku.reset")
             }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("player.danmaku.fontSize")
-            Text("滚动速度").foregroundStyle(colors.muted).accessibilityHidden(true)
-            Picker("弹幕滚动速度", selection: $danmakuScrollSpeed) {
-                ForEach(CommentDanmakuPreference.ScrollSpeed.allCases) { speed in Text(speed.title).tag(speed) }
-            }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("player.danmaku.scrollSpeed")
+            .disabled(!app.danmaku.enabled)
         }
         .font(.subheadline)
         .tint(colors.accent)
@@ -78,8 +106,8 @@ struct PlayerMorePanel: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("播放倍速").font(.headline).accessibilityAddTraits(.isHeader)
             ViewThatFits(in: .horizontal) {
-                speedGrid(columns: 6)
-                speedGrid(columns: 3)
+                speedGrid(columns: 8)
+                speedGrid(columns: 4)
                 speedGrid(columns: 2)
                 speedGrid(columns: 1)
             }
@@ -92,7 +120,7 @@ struct PlayerMorePanel: View {
                 GridRow {
                     ForEach(0..<columns, id: \.self) { column in
                         let speed = Self.speeds[row * columns + column]
-                        PlayerPanelOption(title: String(format: "%g×", speed),
+                        PlayerPanelOption(title: PlaybackSpeed.label(speed),
                                           selected: app.speed == speed, colors: colors) {
                             session.setSpeed(speed)
                         }

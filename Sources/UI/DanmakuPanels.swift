@@ -3,6 +3,7 @@
 // player's bottom bar and the settings sheet. 参数面板：开关独占最上一行，往下每行「左边名称、
 // 右边一整条分段按钮」；屏占比决定弹幕层的高度，行数由字号和这块高度自动换算。
 import SwiftUI
+import UIKit
 
 /// 弹幕开关与设置的图标入口，尺寸贴在倍速左边，横竖屏一致。
 struct DanmakuControl: View {
@@ -31,13 +32,16 @@ struct DanmakuControl: View {
     }
 }
 
-/// 参数面板。开关独占最上一行，往下五行都是「左边名称、右边一整条分段按钮」，
-/// 整个面板内容一屏放得下，不用滚动也不用滑杆。
+/// 弹幕设置在窄屏和横屏时也可以滚动访问。
 struct DanmakuSettingsPanel: View {
     @ObservedObject var model: AppModel
     private var settings: DanmakuSettings { model.danmaku }
 
     var body: some View {
+        ScrollView { options }.scrollBounceBehavior(.basedOnSize)
+    }
+
+    private var options: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text("弹幕").font(.headline).foregroundStyle(.white)
@@ -59,6 +63,9 @@ struct DanmakuSettingsPanel: View {
             }
             DanmakuChoiceRow(label: "文字效果", labels: DanmakuPrefs.effectLabels, selected: settings.effect, enabled: settings.enabled) {
                 model.setDanmaku(settings.copy(effect: $0))
+            }
+            DanmakuChoiceRow(label: "弹幕密度", labels: DanmakuPrefs.densityLabels, selected: settings.density, enabled: settings.enabled) {
+                model.setDanmaku(settings.copy(density: $0))
             }
             DanmakuChoiceRow(label: "移动速度", labels: DanmakuPrefs.speedLabels, selected: settings.speed, enabled: settings.enabled) {
                 model.setDanmaku(settings.copy(speed: $0))
@@ -115,9 +122,9 @@ private struct DanmakuChoiceRow: View {
 }
 
 private extension DanmakuSettings {
-    func copy(enabled: Bool? = nil, coverage: Int? = nil, font: Int? = nil, opacity: Int? = nil, effect: Int? = nil, speed: Int? = nil) -> DanmakuSettings {
+    func copy(enabled: Bool? = nil, coverage: Int? = nil, font: Int? = nil, opacity: Int? = nil, effect: Int? = nil, speed: Int? = nil, density: Int? = nil) -> DanmakuSettings {
         DanmakuSettings(enabled: enabled ?? self.enabled, coverage: coverage ?? self.coverage, font: font ?? self.font,
-                        opacity: opacity ?? self.opacity, effect: effect ?? self.effect, speed: speed ?? self.speed)
+                        opacity: opacity ?? self.opacity, effect: effect ?? self.effect, speed: speed ?? self.speed, density: density ?? self.density)
     }
 }
 
@@ -141,5 +148,70 @@ struct DanmakuGlyph: View {
                     .offset(x: 8, y: 9)
             }
         }
+    }
+}
+
+/// 弹幕带的位置：`insets` 避开画面和按钮，`reference` 是屏占比所乘的高度，`room` 是带在碰到画面或控件前最多能用的高度。
+struct DanmakuZone {
+    var insets: EdgeInsets
+    var reference: CGFloat
+    var room: CGFloat
+}
+
+/// 设置页和更多面板里选的弹幕参数，换算成主播放表面（时间轴弹幕与评论轮播共用）的绘制参数。
+struct DanmakuStyle: Equatable {
+    static let baseFontSize: CGFloat = 16
+    /// 黑边用四个方向的零模糊阴影叠出来。
+    static let outlineOffsets = [CGSize(width: 1, height: 0), CGSize(width: -1, height: 0),
+                                 CGSize(width: 0, height: 1), CGSize(width: 0, height: -1)]
+
+    let fontSize: CGFloat
+    let opacity: Double
+    let effect: Int
+    /// 播放时钟的倍数，大于 1 滚得更快。
+    let speed: Double
+    let coverage: CGFloat
+    let laneHeight: CGFloat
+    /// 同一行相邻两条弹幕之间至少留出的距离。
+    let gap: CGFloat
+
+    init(_ settings: DanmakuSettings) {
+        let settings = settings.normalized()
+        fontSize = Self.baseFontSize * DanmakuPrefs.fontScale(settings.font)
+        opacity = Double(settings.opacity) / 100
+        effect = settings.effect
+        speed = 1 / DanmakuPrefs.speedScale(settings.speed)
+        coverage = CGFloat(DanmakuPrefs.coverageFraction(settings.coverage))
+        laneHeight = UIFont.systemFont(ofSize: fontSize, weight: .semibold).lineHeight * DanmakuPrefs.linePitch(settings.density)
+        gap = DanmakuPrefs.gap(settings.density)
+    }
+
+    /// 屏占比换算出的行数：占 `reference` 的比例，但不超过 `room`，且至少一行。
+    func laneCount(reference: CGFloat, room: CGFloat) -> Int {
+        DanmakuLayout.trackCount(band: min(coverage * reference, max(room, laneHeight)), pitch: laneHeight)
+    }
+}
+
+extension View {
+    /// 评论轮播的文字效果：白字、黑边或阴影，与时间轴弹幕的画布绘制一致。
+    @ViewBuilder func danmakuEffect(_ effect: Int) -> some View {
+        switch effect {
+        case DanmakuPrefs.effectStroke:
+            shadow(color: .black, radius: 0, x: 1, y: 0).shadow(color: .black, radius: 0, x: -1, y: 0)
+                .shadow(color: .black, radius: 0, x: 0, y: 1).shadow(color: .black, radius: 0, x: 0, y: -1)
+        case DanmakuPrefs.effectShadow:
+            shadow(color: .black, radius: 1.5, y: 1)
+        default:
+            self
+        }
+    }
+}
+
+extension AppModel {
+    /// 播放页开关、本集评论条和设置页共用同一个 `danmaku.enabled`。
+    func setDanmakuEnabled(_ enabled: Bool) {
+        var next = danmaku
+        next.enabled = enabled
+        setDanmaku(next)
     }
 }

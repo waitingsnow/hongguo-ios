@@ -77,17 +77,23 @@ struct PlaybackRequest: Identifiable, Hashable {
 @MainActor
 final class AppModel: ObservableObject {
     @Published var theme: AppTheme { didSet { UserDefaults.standard.set(theme.rawValue, forKey: "theme") } }
-    /// nil until the user picks a mode, so each layout keeps its natural look.
+    /// nil until the user picks a mode; defaults to following the system appearance.
     @Published var appearanceMode: AppearanceMode? { didSet { UserDefaults.standard.set(appearanceMode?.rawValue, forKey: "appearanceMode") } }
     /// The full-screen video feed (沉浸暗场's home, or 刷剧 in the other layouts) stays dark in every mode, including its status bar and tab bar.
     @Published var feedOnScreen = false
     @Published var autoNext: Bool { didSet { UserDefaults.standard.set(autoNext, forKey: "autoNext") } }
+    @Published var automaticPictureInPicture: Bool { didSet { UserDefaults.standard.set(automaticPictureInPicture, forKey: "automaticPictureInPicture") } }
     @Published var preloadNext: Bool { didSet { UserDefaults.standard.set(preloadNext, forKey: "preloadNext") } }
     @Published var speed: Float { didSet { UserDefaults.standard.set(speed, forKey: "speed") } }
     /// 默认清晰度 for every new episode; the player's 清晰度 button changes it too, like the speed.
     @Published var quality: VideoQuality { didSet { UserDefaults.standard.set(quality.rawValue, forKey: "quality") } }
+    /// The same preference as `quality` in the string form used by `PlaybackQuality`.
+    var playbackQuality: String {
+        get { quality.rawValue }
+        set { quality = VideoQuality(rawValue: PlaybackQuality.normalize(newValue)) ?? .automatic }
+    }
     /// 官方弹幕参数；每一项单独落盘，键名与 Android 端同一语义（屏占比用千分数）。
-    @Published var danmaku: DanmakuSettings { didSet { Self.storeDanmaku(danmaku) } }
+    @Published var danmaku: DanmakuSettings { didSet { danmaku.store(in: .standard) } }
     @Published var tab = 0
     @Published var systemDark = UITraitCollection.current.userInterfaceStyle == .dark
     @Published private(set) var playback: PlaybackRequest?
@@ -100,7 +106,7 @@ final class AppModel: ObservableObject {
     private var openTask: Task<Void, Never>?
     private var openID: UUID?
     let library = LibraryStore.shared
-    var currentMode: AppearanceMode { appearanceMode ?? (theme.defaultDark ? .dark : .light) }
+    var currentMode: AppearanceMode { appearanceMode ?? .system }
     private var modeDark: Bool {
         switch currentMode { case .system: return systemDark; case .light: return false; case .dark: return true }
     }
@@ -131,73 +137,57 @@ final class AppModel: ObservableObject {
 
     init() {
         let defaults = UserDefaults.standard
-        theme = AppTheme(rawValue: defaults.string(forKey: "theme") ?? "warm") ?? .warm
+        theme = AppTheme(rawValue: defaults.string(forKey: "theme") ?? AppTheme.immersive.rawValue) ?? .immersive
         // The old switch 深色模式时自动切换 meant following the system.
         appearanceMode = defaults.string(forKey: "appearanceMode").flatMap(AppearanceMode.init) ?? (defaults.bool(forKey: "followSystemDark") ? .system : nil)
         defaults.register(defaults: ["autoNext": true])
         autoNext = defaults.bool(forKey: "autoNext")
+        automaticPictureInPicture = defaults.object(forKey: "automaticPictureInPicture") as? Bool ?? true
         preloadNext = defaults.object(forKey: "preloadNext") as? Bool ?? false
-        let saved = defaults.float(forKey: "speed")
-        speed = [Float(0.5), 0.75, 1, 1.25, 1.5, 2].contains(saved) ? saved : 1
+        speed = PlaybackSpeed.normalize(defaults.float(forKey: "speed"))
         quality = defaults.string(forKey: "quality").flatMap(VideoQuality.init) ?? .p1080
-        danmaku = Self.loadDanmaku(defaults).normalized()
-    }
-
-    private static func loadDanmaku(_ defaults: UserDefaults) -> DanmakuSettings {
-        let permille = defaults.integer(forKey: "danmaku_coverage_permille")
-        return DanmakuSettings(
-            enabled: defaults.object(forKey: "danmaku_enabled") as? Bool ?? true,
-            coverage: permille > 0 ? DanmakuPrefs.coverageFromPermille(permille) : DanmakuPrefs.coverageDefault,
-            font: DanmakuPrefs.font(defaults.integer(forKey: "danmaku_font")),
-            opacity: DanmakuPrefs.opacity(defaults.integer(forKey: "danmaku_opacity")),
-            effect: DanmakuPrefs.effect(defaults.integer(forKey: "danmaku_effect")),
-            speed: DanmakuPrefs.speed(defaults.integer(forKey: "danmaku_speed")))
-    }
-
-    private static func storeDanmaku(_ next: DanmakuSettings) {
-        let defaults = UserDefaults.standard
-        let normalized = next.normalized()
-        defaults.set(normalized.enabled, forKey: "danmaku_enabled")
-        defaults.set(DanmakuPrefs.coveragePermille(normalized.coverage), forKey: "danmaku_coverage_permille")
-        defaults.set(normalized.font, forKey: "danmaku_font")
-        defaults.set(normalized.opacity, forKey: "danmaku_opacity")
-        defaults.set(normalized.effect, forKey: "danmaku_effect")
-        defaults.set(normalized.speed, forKey: "danmaku_speed")
+        danmaku = DanmakuSettings.load(from: defaults)
     }
 
     func setDanmaku(_ next: DanmakuSettings) { danmaku = next.normalized() }
 
-    func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil,
+    func play(_ detail: DramaDetail, index: Int? = nil, resume: LibraryEntry? = nil, recordsLocalHistory: Bool? = nil,
               sleepDeadline: ContinuousClock.Instant? = nil, present: (PlaybackRequest) -> Void) {
         guard !detail.episodes.isEmpty else { openError = "这部剧暂时没有可播放剧集。"; return }
         DramaDetails.remember(detail)
         let entry = resume ?? latestProgress(for: detail.drama.id)
-        let selected = index ?? entry.flatMap { entry in detail.episodes.firstIndex { $0.id == entry.episodeID } ?? detail.episodes.firstIndex { $0.index == entry.episodeIndex } } ?? 0
+        let selected = index ?? entry?.resumeIndex(in: detail.episodes) ?? 0
         let bounded = min(max(selected, 0), detail.episodes.count - 1)
-        let savedPosition = entry.map { ($0.episodeID == detail.episodes[bounded].id || $0.episodeIndex == detail.episodes[bounded].index) ? $0.position : 0 } ?? 0
-        present(PlaybackRequest(detail: detail, index: bounded, position: savedPosition, recordsLocalHistory: resume == nil, sleepDeadline: sleepDeadline))
+        let savedPosition = entry.map { !$0.completed && ($0.episodeID == detail.episodes[bounded].id || $0.episodeIndex == detail.episodes[bounded].index) ? $0.position : 0 } ?? 0
+        present(PlaybackRequest(detail: detail, index: bounded, position: savedPosition,
+                                recordsLocalHistory: recordsLocalHistory ?? (resume == nil), sleepDeadline: sleepDeadline))
     }
 
-    /// Where this drama was left: this device's history or the account's, whichever was watched more recently, so
-    /// an episode watched on another device continues here.
+    /// Where this drama was left: this device's history for the signed-in account or guest, or the account's cloud
+    /// progress, whichever was watched more recently, so an episode watched on another device continues here.
+    /// Cloud progress the user removed or cleared on this device stays hidden until the account shows a newer view.
     func latestProgress(for dramaID: String) -> LibraryEntry? {
-        let local = library.progress(for: dramaID)
-        guard let cloud = AccountService.shared.cloudProgress(for: dramaID) else { return local }
+        let account = AccountService.shared
+        let owner = account.historyOwner
+        let local = library.visibleHistory(owner: owner, cloud: []).first { $0.id == dramaID }
+            ?? library.favorites.first { $0.id == dramaID }
+        guard let cloud = account.cloudProgress(for: dramaID), library.isCloudEntryVisible(cloud, owner: owner) else { return local }
         guard let local else { return cloud }
         return cloud.updatedAt > local.updatedAt.addingTimeInterval(5) ? cloud : local
     }
 
-    func play(_ drama: Drama, present: @escaping @MainActor (PlaybackRequest) -> Void) {
-        openPlayback(drama, present: present)
+    func play(_ drama: Drama, resume: LibraryEntry? = nil, present: @escaping @MainActor (PlaybackRequest) -> Void) {
+        openPlayback(drama, resume: resume, present: present)
     }
 
     @discardableResult
-    func openPlayback(_ drama: Drama, canPresent: @escaping @MainActor () -> Bool = { true },
+    func openPlayback(_ drama: Drama, resume: LibraryEntry? = nil, canPresent: @escaping @MainActor () -> Bool = { true },
                       sleepDeadline: @escaping @MainActor () -> ContinuousClock.Instant? = { nil },
                       present: @escaping @MainActor (PlaybackRequest) -> Void) -> Task<Void, Never> {
         openTask?.cancel()
         let ticket = UUID()
         let sourceTab = tab
+        let owner = AccountService.shared.historyOwner
         openID = ticket
         openingDramaID = drama.id
         let task = Task { [weak self] in
@@ -212,8 +202,9 @@ final class AppModel: ObservableObject {
                 let detail = try await DramaDetails.load(drama)
                 await progress
                 try Task.checkCancellation()
-                guard let self, self.openID == ticket, self.tab == sourceTab, canPresent() else { return }
-                self.play(detail, sleepDeadline: sleepDeadline(), present: present)
+                guard let self, self.openID == ticket, self.tab == sourceTab, canPresent(),
+                      AccountService.shared.historyOwner == owner else { return }
+                self.play(detail, resume: resume, recordsLocalHistory: true, sleepDeadline: sleepDeadline(), present: present)
             } catch is CancellationError { }
             catch {
                 if let self, self.openID == ticket, self.tab == sourceTab, !Task.isCancelled, canPresent() { self.openError = friendlyError(error) }
@@ -380,4 +371,13 @@ func timeLabel(_ seconds: Double) -> String {
     guard seconds.isFinite else { return "00:00" }
     let value = max(0, Int(seconds))
     return String(format: "%02d:%02d", value / 60, value % 60)
+}
+
+extension LibraryEntry {
+    var progressLabel: String? {
+        guard !episodeID.isEmpty, episodeIndex > 0 else { return nil }
+        if seriesCompleted { return "全剧已看完" }
+        if completed { return "第 \(episodeIndex) 集已看完 · 接着看下一集" }
+        return "第 \(episodeIndex) 集 · \(timeLabel(position))"
+    }
 }

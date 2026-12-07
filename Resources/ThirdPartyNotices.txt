@@ -122,3 +122,22 @@ Public guest episode playback
   https://github.com/OOIUa/hongguo-ios/commit/665868b5275b7d7c02767a32f30a5670a5e71efa
 - The web-player fallback follows jackotom/hongguo-drama v8.0, src/native/hongguo.js (GPL-3.0-only).
   https://github.com/jackotom/hongguo-drama/blob/8d14d07b3aaf99ecbe6b3ecb8ba2d0308261845d/src/native/hongguo.js
+- The iOS implementation checks the public episode page's guest availability and
+  declared duration before accepting complete media through the native player.
+
+Playback comments and public catalog (2026-11-27)
+
+- The iOS density settings, high-like badges and emoji mappings follow hongguo-android PR #16 (GPL-3.0-only), extending its PR #13 port from jycao2/hongguoTV.
+  https://github.com/OOIUa/hongguo-android/pull/16
+  https://github.com/jycao2/hongguoTV/tree/09019a35691fcbf054217eb7fcf039c7a8dc25e7
+- Actor rankings and read-only series reviews follow the response formats used by hongguo-android v0.8.2 (GPL-3.0-only).
+  https://github.com/OOIUa/hongguo-android/tree/v0.8.2/app/src/main/java/com/hongguo/android
+
+## iOS 单集播放
+
+单集请求与片源解析参考 OOIUa/hongguo-android v0.8.5（GPL-3.0-only）和 Amor5207/lvguo-core 1.1.7（GPL-3.0）。本应用沿用已有的本机播放组件。
+https://github.com/OOIUa/hongguo-android/commit/316e5f2
+https://github.com/Amor5207/lvguo-core/commit/59c02cc19c07a6aa740c02cd7a64e213ef75e6c8
+
+单集与批量接口的请求格式、尝试顺序和分集匹配参考 Amor5207/lvguo-core 1.1.9（GPL-3.0）。
+https://github.com/Amor5207/lvguo-core/commit/98e13a601012d70a87ef0aaf409e4c25f727148d

@@ -5,37 +5,47 @@ import UIKit
 struct TimedEpisodeDanmaku: View {
     let items: [EpisodeDanmaku]
     let player: AVPlayer
+    let style: DanmakuStyle
+    let laneCount: Int
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(CommentDanmakuPreference.fontSizeKey) private var fontSize: CommentDanmakuPreference.FontSize = .standard
-    @AppStorage(CommentDanmakuPreference.scrollSpeedKey) private var scrollSpeed: CommentDanmakuPreference.ScrollSpeed = .standard
     @State private var timeline = TimedDanmakuTimeline()
 
     var body: some View {
-        let font = UIFont.systemFont(ofSize: fontSize.points, weight: .semibold)
-        let laneHeight = fontSize.points + 11
+        let font = UIFont.systemFont(ofSize: style.fontSize, weight: .semibold)
+        let lanes = reduceMotion ? 1 : max(1, laneCount)
         GeometryReader { geometry in
             DanmakuAnimation(player: player, minimumInterval: reduceMotion ? 0.1 : nil,
-                             speed: scrollSpeed.multiplier) { frame in
+                             speed: style.speed) { frame in
                 let labels = timeline.frame(
                     items: items, playback: frame, width: geometry.size.width,
-                    fontSize: fontSize.points, reduceMotion: reduceMotion
+                    fontSize: style.fontSize, laneCount: max(1, laneCount), gap: style.gap, reduceMotion: reduceMotion
                 ) { text in
                     ceil((text as NSString).size(withAttributes: [.font: font]).width)
                 }
                 Canvas { context, _ in
-                    context.addFilter(.shadow(color: .black, radius: 1.5, y: 1))
+                    switch style.effect {
+                    case DanmakuPrefs.effectStroke:
+                        for offset in DanmakuStyle.outlineOffsets {
+                            context.addFilter(.shadow(color: .black, radius: 0, x: offset.width, y: offset.height))
+                        }
+                    case DanmakuPrefs.effectShadow:
+                        context.addFilter(.shadow(color: .black, radius: 1.5, y: 1))
+                    default:
+                        break
+                    }
                     for label in labels {
                         let text = Text(verbatim: label.text)
                             .font(.system(size: font.pointSize, weight: .semibold))
                             .foregroundStyle(.white)
-                        context.draw(text, at: CGPoint(x: label.x, y: CGFloat(label.lane) * laneHeight + 2),
+                        context.draw(text, at: CGPoint(x: label.x, y: CGFloat(label.lane) * style.laneHeight + 2),
                                      anchor: .topLeading)
                     }
                 }
+                .opacity(style.opacity)
             }
         }
-        .frame(height: laneHeight * CGFloat(reduceMotion ? 1 : TimedDanmakuTimeline.laneCount) + 2)
+        .frame(height: style.laneHeight * CGFloat(lanes) + 2)
         .clipped()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
@@ -220,38 +230,42 @@ final class TimedDanmakuTimeline {
         let startDistance: CGFloat
     }
 
-    static let laneCount = 3
+    static let defaultLaneCount = 3
+    static let defaultGap: CGFloat = 12
     private static let pointsPerSecond: CGFloat = 60
-    private static let laneGap: CGFloat = 12
+    private static let reducedMotionInset: CGFloat = 12
     private static let staticDistance = 6 * pointsPerSecond
 
     private var entries: [Entry] = []
-    private var laneAvailableAt = Array(repeating: CGFloat.zero, count: laneCount)
+    private var laneAvailableAt = Array(repeating: CGFloat.zero, count: defaultLaneCount)
     private var distance: CGFloat = 0
     private var nextMediaTime: Double?
     private var lastAlignment: Int?
     private var lastFontSize: CGFloat?
+    private var lastLaneCount: Int?
     private var lastReduceMotion: Bool?
 
-    private func reset(at mediaTime: Double, distance: CGFloat) {
+    private func reset(at mediaTime: Double, distance: CGFloat, laneCount: Int) {
         entries.removeAll(keepingCapacity: true)
-        laneAvailableAt = Array(repeating: distance, count: Self.laneCount)
+        laneAvailableAt = Array(repeating: distance, count: laneCount)
         nextMediaTime = mediaTime
     }
 
     func frame(items: [EpisodeDanmaku], playback: DanmakuPlaybackClock.Frame,
-               width: CGFloat, fontSize: CGFloat, reduceMotion: Bool,
+               width: CGFloat, fontSize: CGFloat, laneCount: Int = TimedDanmakuTimeline.defaultLaneCount,
+               gap: CGFloat = TimedDanmakuTimeline.defaultGap, reduceMotion: Bool,
                measure: (String) -> CGFloat) -> [Label] {
         guard let mediaTime = playback.mediaTime else { return [] }
         distance = CGFloat(playback.elapsed) * Self.pointsPerSecond
         if lastAlignment != playback.alignment {
-            reset(at: mediaTime, distance: distance)
+            reset(at: mediaTime, distance: distance, laneCount: laneCount)
             lastAlignment = playback.alignment
         }
-        if lastFontSize != fontSize || lastReduceMotion != reduceMotion {
-            reset(at: nextMediaTime ?? mediaTime, distance: distance)
+        if lastFontSize != fontSize || lastReduceMotion != reduceMotion || lastLaneCount != laneCount {
+            reset(at: nextMediaTime ?? mediaTime, distance: distance, laneCount: laneCount)
             lastFontSize = fontSize
             lastReduceMotion = reduceMotion
+            lastLaneCount = laneCount
         }
 
         entries.removeAll { entry in
@@ -259,19 +273,19 @@ final class TimedDanmakuTimeline {
             return distance - entry.startDistance >= lifetime
         }
         if playback.isAdvancing, width > 0, mediaTime >= (nextMediaTime ?? mediaTime) {
-            admit(items, from: nextMediaTime ?? mediaTime, through: mediaTime, reduceMotion: reduceMotion, measure: measure)
+            admit(items, from: nextMediaTime ?? mediaTime, through: mediaTime, gap: gap, reduceMotion: reduceMotion, measure: measure)
             nextMediaTime = mediaTime.nextUp
         }
 
         return entries.map { entry in
-            let x = reduceMotion ? Self.laneGap : width - (distance - entry.startDistance)
+            let x = reduceMotion ? Self.reducedMotionInset : width - (distance - entry.startDistance)
             return Label(text: entry.text, x: x, lane: entry.lane)
         }
     }
 
     private func admit(_ items: [EpisodeDanmaku], from start: Double, through end: Double,
-                       reduceMotion: Bool, measure: (String) -> CGFloat) {
-        let lanes = reduceMotion ? 1 : Self.laneCount
+                       gap: CGFloat, reduceMotion: Bool, measure: (String) -> CGFloat) {
+        let lanes = reduceMotion ? 1 : laneAvailableAt.count
         guard laneAvailableAt.prefix(lanes).contains(where: { $0 <= distance }) else { return }
 
         var lower = items.startIndex
@@ -291,7 +305,7 @@ final class TimedDanmakuTimeline {
             guard !text.isEmpty else { continue }
             let width = reduceMotion ? 0 : measure(text)
             entries.append(Entry(text: text, lane: lane, width: width, startDistance: distance))
-            laneAvailableAt[lane] = distance + (reduceMotion ? Self.staticDistance : width + Self.laneGap)
+            laneAvailableAt[lane] = distance + (reduceMotion ? Self.staticDistance : width + gap)
         }
     }
 }

@@ -10,11 +10,18 @@ enum EpisodeStream {
 
     static func open(episodeID: String, seriesID: String, quality: VideoQuality,
                      progress: @escaping ProgressiveSource.Progress = { _, _ in }) async throws -> ProgressivePlayback {
+        try await openReportingDefinition(episodeID: episodeID, seriesID: seriesID, quality: quality, progress: progress).stream
+    }
+
+    /// Also returns the rendition the server actually offered, so the player can tell when a chosen 清晰度 fell back.
+    static func openReportingDefinition(episodeID: String, seriesID: String, quality: VideoQuality,
+                                        progress: @escaping ProgressiveSource.Progress = { _, _ in }) async throws -> (stream: ProgressivePlayback, definition: String) {
         let track = try await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID, quality: quality)
         try Task.checkCancellation()
-        return try await ProgressivePlayback.open(track: track, episodeID: episodeID, renew: {
+        let stream = try await ProgressivePlayback.open(track: track, episodeID: episodeID, renew: {
             try await DramaAPI.shared.track(episodeID: episodeID, seriesID: seriesID, quality: quality)
         }, progress: progress)
+        return (stream, track.definition)
     }
 
 }

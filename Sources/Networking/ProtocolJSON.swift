@@ -61,6 +61,7 @@ enum ProtocolJSON {
         guard let count = Int(text(value)), count >= 0 else { return nil }
         return count
     }
+    static func int64(_ value: Any?) -> Int64 { Int64(text(value)) ?? 0 }
     static func bool(_ value: Any?, default fallback: Bool = false) -> Bool {
         if let boolean = value as? Bool { return boolean }
         switch text(value).lowercased() { case "true", "1": return true; case "false", "0": return false; default: return fallback }

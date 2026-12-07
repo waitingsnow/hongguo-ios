@@ -8,34 +8,14 @@ struct DiscussionEpisode: Hashable {
     var detailFavoriteCount: Int? = nil
 }
 
-enum CommentDanmakuPreference {
-    static let key = "playback.commentDanmaku"
-    static let defaultValue = true
-    static let fontSizeKey = "playback.commentDanmaku.fontSize"
-    static let scrollSpeedKey = "playback.commentDanmaku.scrollSpeed"
-
-    enum FontSize: String, CaseIterable, Identifiable {
-        case small, standard, large
-        var id: Self { self }
-        var title: String { switch self { case .small: "小"; case .standard: "中"; case .large: "大" } }
-        var points: CGFloat { switch self { case .small: 12; case .standard: 15; case .large: 19 } }
-    }
-
-    enum ScrollSpeed: String, CaseIterable, Identifiable {
-        case slow, standard, fast
-        var id: Self { self }
-        var title: String { switch self { case .slow: "慢"; case .standard: "标准"; case .fast: "快" } }
-        var multiplier: Double { switch self { case .slow: 0.75; case .standard: 1; case .fast: 1.35 } }
-    }
-}
-
 struct DiscussionControls: View {
-    @AppStorage(CommentDanmakuPreference.key) private var enabled = CommentDanmakuPreference.defaultValue
+    @EnvironmentObject private var model: AppModel
     @Environment(\.episodeCommentPreview) private var preview
     @Environment(\.episodeDanmakuSource) private var danmakuSource
     let showComments: () -> Void
 
     var body: some View {
+        let enabled = model.danmaku.enabled
         let available = danmakuSource.isAvailable(preview)
         let danmakuCount = danmakuSource.count(preview)
         let commentCount = preview?.displayCount
@@ -43,7 +23,7 @@ struct DiscussionControls: View {
             preview?.totalCount == nil ? "公开预览 \(count) 条" : "\(count) 条"
         } ?? "暂未取得数量"
         Group {
-            Button { enabled.toggle() } label: {
+            Button { model.setDanmakuEnabled(!enabled) } label: {
                 InteractionButtonIcon(symbol: AppSymbol.danmaku(available && enabled), count: danmakuCount, lowerBound: danmakuSource.isLowerBound)
                     .opacity(available ? 1 : 0.45)
             }
@@ -154,8 +134,9 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
     let foreground: Bool
     let hideDanmaku: Bool
     let danmakuInsets: EdgeInsets
+    let danmakuZone: DanmakuZone?
     @Binding var presented: Bool
-    @AppStorage(CommentDanmakuPreference.key) private var enabled = CommentDanmakuPreference.defaultValue
+    @EnvironmentObject private var model: AppModel
     @State private var result: (episode: DiscussionEpisode, outcome: Outcome)?
     @State private var seriesFavoriteCount: (seriesID: String, count: Int)?
     @State private var retry = 0
@@ -171,6 +152,14 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
         let episode: DiscussionEpisode?
         let retry: Int
     }
+
+    private var enabled: Bool { model.danmaku.enabled }
+    private var enabledBinding: Binding<Bool> {
+        Binding(get: { model.danmaku.enabled }, set: { model.setDanmakuEnabled($0) })
+    }
+
+    /// Callers that give no zone keep the three-lane room the layout always reserved.
+    private static let unzonedRoom: CGFloat = 92
 
     private var request: Request {
         Request(episode: foreground ? episode : nil, retry: retry)
@@ -211,14 +200,20 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
         .environment(\.discussionSeriesFavoriteCount, currentFavoriteCount)
         .overlay(alignment: .top) {
             if enabled, foreground, !hideDanmaku, !presented, let player {
-                Group {
-                    if case .native = danmakuSource, let timeline {
-                        TimedEpisodeDanmaku(items: timeline.items, player: player)
-                    } else if danmakuSource == .commentPreview, let preview, preview.hasDisplayableComments {
-                        CommentDanmaku(comments: preview.items, player: player)
-                    }
-                }.id(episode).padding(danmakuInsets)
-                    .allowsHitTesting(false).accessibilityHidden(true).transition(.opacity)
+                GeometryReader { geometry in
+                    let insets = danmakuZone?.insets ?? danmakuInsets
+                    let style = DanmakuStyle(model.danmaku)
+                    let lanes = style.laneCount(reference: danmakuZone?.reference ?? geometry.size.height - insets.top - insets.bottom,
+                                                room: danmakuZone?.room ?? Self.unzonedRoom)
+                    Group {
+                        if case .native = danmakuSource, let timeline {
+                            TimedEpisodeDanmaku(items: timeline.items, player: player, style: style, laneCount: lanes)
+                        } else if danmakuSource == .commentPreview, let preview, preview.hasDisplayableComments {
+                            CommentDanmaku(comments: preview.items, player: player, style: style, laneCount: lanes)
+                        }
+                    }.id(episode).padding(insets)
+                }
+                .allowsHitTesting(false).accessibilityHidden(true).transition(.opacity)
             }
         }
         .task(id: TimelineRequest(episode: foreground && !hideDanmaku ? episode : nil, player: player.map(ObjectIdentifier.init), enabled: enabled)) {
@@ -279,7 +274,7 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
                 .safeAreaInset(edge: .bottom) {
                     if danmakuSource.isAvailable(preview) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Toggle("显示本集弹幕", isOn: $enabled)
+                            Toggle("显示本集弹幕", isOn: enabledBinding)
                             if case .native = danmakuSource {
                                 Text("按本集播放时间显示").font(.caption).foregroundStyle(.secondary)
                                     .accessibilityIdentifier("discussion.timelineSource")
@@ -382,31 +377,32 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
 extension View {
     func episodeDiscussion(_ episode: DiscussionEpisode?, player: AVPlayer?, foreground: Bool,
                            hideDanmaku: Bool = false, danmakuInsets: EdgeInsets = EdgeInsets(top: 68, leading: 0, bottom: 0, trailing: 0),
+                           danmakuZone: DanmakuZone? = nil,
                            presented: Binding<Bool>) -> some View {
         modifier(EpisodeDiscussionPresentation(episode: episode, player: player,
                                                foreground: foreground, hideDanmaku: hideDanmaku,
-                                               danmakuInsets: danmakuInsets, presented: presented))
+                                               danmakuInsets: danmakuInsets, danmakuZone: danmakuZone, presented: presented))
     }
 }
 
 struct CommentDanmaku: View {
     let comments: [EpisodeComment]
     let player: AVPlayer
+    let style: DanmakuStyle
+    let laneCount: Int
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @AppStorage(CommentDanmakuPreference.fontSizeKey) private var fontSize: CommentDanmakuPreference.FontSize = .standard
-    @AppStorage(CommentDanmakuPreference.scrollSpeedKey) private var scrollSpeed: CommentDanmakuPreference.ScrollSpeed = .standard
     var body: some View {
         let labels = ForEach(comments) { comment in
             Text(verbatim: String(comment.singleLineText.prefix(70)))
-                .font(.system(size: fontSize.points, weight: .semibold)).foregroundStyle(.white)
-                .fixedSize().shadow(color: .black, radius: 1.5, y: 1)
+                .font(.system(size: style.fontSize, weight: .semibold)).foregroundStyle(.white)
+                .fixedSize().danmakuEffect(style.effect)
                 .padding(2).tag(comment.id)
         }
-        let lanes = min(reduceMotion ? 1 : 3, comments.count)
-        let laneHeight = fontSize.points + 11
+        let lanes = min(reduceMotion ? 1 : max(1, laneCount), comments.count)
+        let laneHeight = style.laneHeight
         DanmakuAnimation(player: player, minimumInterval: reduceMotion ? 0.5 : nil,
-                         speed: scrollSpeed.multiplier) { frame in
-            let placements = Self.placements(at: frame, commentCount: comments.count, reduceMotion: reduceMotion)
+                         speed: style.speed) { frame in
+            let placements = Self.placements(at: frame, commentCount: comments.count, reduceMotion: reduceMotion, laneLimit: lanes)
             Canvas { context, size in
                 for placement in placements {
                     let id = comments[placement.commentIndex].id
@@ -417,6 +413,7 @@ struct CommentDanmaku: View {
                 }
             } symbols: { labels }
             .frame(height: CGFloat(lanes) * laneHeight + 2).clipped()
+            .opacity(style.opacity)
         }
     }
 
@@ -432,8 +429,9 @@ struct CommentDanmaku: View {
         }
     }
 
-    static func placements(at frame: DanmakuPlaybackClock.Frame, commentCount: Int, reduceMotion: Bool) -> [Placement] {
-        let lanes = min(reduceMotion ? 1 : 3, commentCount)
+    static func placements(at frame: DanmakuPlaybackClock.Frame, commentCount: Int, reduceMotion: Bool,
+                           laneLimit: Int = 3) -> [Placement] {
+        let lanes = min(reduceMotion ? 1 : laneLimit, commentCount)
         guard frame.mediaTime != nil, lanes > 0 else { return [] }
         let spacing = reduceMotion ? 6.0 : 10.0 / Double(lanes)
         let latest = Int(frame.elapsed / spacing)

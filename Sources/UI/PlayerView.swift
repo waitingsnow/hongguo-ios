@@ -148,14 +148,14 @@ struct PlayerScreen: View {
                          pinched: { enabled in if !landscape && detailSwipe == nil { setCleanScreen(enabled) } })
             .overlay {
                 if inlineForeground && session.holding && !sheetVisible && !sliding, let speedLockZone {
-                    SpeedLockTarget(zone: speedLockZone)
+                    SpeedLockTarget(zone: speedLockZone, speed: session.holdSpeed)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea()
             .accessibilityElement()
             .accessibilityLabel("视频画面")
-            .accessibilityValue(session.pausedBySleepTimer ? "已暂停" : session.speedLocked ? "已锁定 2 倍速" : session.isPlaying ? "播放中" : session.player == nil ? "准备中" : "已暂停")
+            .accessibilityValue(session.pausedBySleepTimer ? "已暂停" : session.speedLocked ? "已锁定 \(speedPhrase(session.holdSpeed))" : session.isPlaying ? "播放中" : session.player == nil ? "准备中" : "已暂停")
             .accessibilityHint(videoAccessibilityHint)
             .accessibilityAddTraits(.isButton)
             .accessibilityAction {
@@ -167,7 +167,7 @@ struct PlayerScreen: View {
                     Button(cleanScreen ? "退出清屏" : "清屏播放") { setCleanScreen(!cleanScreen) }
                     Button("下一集", action: session.next)
                     Button("上一集", action: session.previous)
-                    if session.canLockSpeed { Button("锁定 2 倍速", action: session.lockSpeed) }
+                    if session.canLockSpeed { Button("锁定 \(speedPhrase(session.holdSpeed))", action: session.lockSpeed) }
                     if session.speedLocked { Button("解锁倍速", action: session.unlockSpeed) }
                 }
             }
@@ -245,15 +245,26 @@ struct PlayerScreen: View {
         }
         .overlay(alignment: .topTrailing) {
             if inlineForeground && !locked && !explicitCleanScreen {
-                SpeedLockStatus(locked: session.speedLocked, restoredSpeed: speedLabel,
+                SpeedLockStatus(locked: session.speedLocked, restoredSpeed: speedLabel, lockedSpeed: session.holdSpeed,
                                 identifier: "player.speedUnlock", unlock: session.unlockSpeed)
                     .padding(.trailing, picture == nil ? 20 : 66).padding(.top, picture == nil ? 58 : 4)
             }
         }
+        .overlay(alignment: .top) {
+            if inlineForeground, !session.holding, let notice = session.qualityNotice {
+                Text(notice).font(.caption.weight(.semibold)).foregroundStyle(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(.black.opacity(0.68), in: Capsule())
+                    .padding(.top, picture == nil ? 58 : 4)
+                    .allowsHitTesting(false).transition(.opacity)
+                    .accessibilityIdentifier("player.qualityNotice")
+            }
+        }
+        .animation(.easeOut(duration: 0.18), value: session.qualityNotice)
         .episodeDiscussion(DiscussionEpisode(seriesID: session.detail.drama.id, episodeID: session.episode.id, number: session.episode.index, detailFavoriteCount: session.detail.favoriteCount),
                            player: session.player, foreground: inlineForeground,
                            hideDanmaku: explicitCleanScreen,
-                           danmakuInsets: layout.danmakuInsets(around: picture),
+                           danmakuZone: layout.danmakuZone(around: picture),
                            presented: $commentsVisible)
     }
 
@@ -833,7 +844,7 @@ struct PlayerScreen: View {
                 }
             }
             if showingHint {
-                Text("长按 2× · 纵滑锁定 · 横滑调进度").font(.caption2)
+                Text("长按 \(PlaybackSpeed.label(session.holdSpeed)) · 纵滑锁定 · 横滑调进度").font(.caption2)
                     .foregroundStyle(.white.opacity(0.75)).accessibilityIdentifier("player.gestureHint")
             }
             HStack(spacing: 10) {
@@ -854,7 +865,7 @@ struct PlayerScreen: View {
         }
     }
 
-    private var speedLabel: String { String(format: "%g×", session.app.speed) }
+    private var speedLabel: String { PlaybackSpeed.label(session.app.speed) }
 
 }
 
@@ -914,13 +925,17 @@ struct SeekDragBadge: View {
     }
 }
 
+/// "2 倍速", the spoken form of a playback rate.
+func speedPhrase(_ speed: Float) -> String { String(format: "%g 倍速", speed) }
+
 struct SpeedLockTarget: View {
     let zone: SpeedLockZone
+    var speed: Float = 2
 
     var body: some View {
         GeometryReader { geometry in
             let frame = zone.frame(in: CGRect(origin: .zero, size: geometry.size))
-            Label(zone == .upper ? "2× 播放中 · 向上滑入锁定" : "2× 播放中 · 向下滑入锁定",
+            Label(zone == .upper ? "\(PlaybackSpeed.label(speed)) 播放中 · 向上滑入锁定" : "\(PlaybackSpeed.label(speed)) 播放中 · 向下滑入锁定",
                   systemImage: zone == .upper ? "arrow.up" : "arrow.down")
                 .font(.subheadline.weight(.semibold)).foregroundStyle(.white)
                 .padding(.horizontal, 6)
@@ -935,6 +950,7 @@ struct SpeedLockTarget: View {
 struct SpeedLockStatus: View {
     let locked: Bool
     let restoredSpeed: String
+    var lockedSpeed: Float = 2
     let identifier: String
     let unlock: () -> Void
     @State private var unlockedMessage: String?
@@ -943,10 +959,10 @@ struct SpeedLockStatus: View {
         ZStack {
             if locked {
                 Button(action: unlock) {
-                    badge("2× 已锁定 · 解锁", icon: "lock.fill")
+                    badge("\(PlaybackSpeed.label(lockedSpeed)) 已锁定 · 解锁", icon: "lock.fill")
                 }.buttonStyle(.plain)
                     .accessibilityLabel("解锁倍速")
-                    .accessibilityValue("已锁定 2 倍速")
+                    .accessibilityValue("已锁定 \(speedPhrase(lockedSpeed))")
                     .accessibilityIdentifier(identifier)
             } else if let unlockedMessage {
                 badge(unlockedMessage, icon: "lock.open")
@@ -962,7 +978,7 @@ struct SpeedLockStatus: View {
                 UISelectionFeedbackGenerator().selectionChanged()
             }
             UIAccessibility.post(notification: .announcement,
-                                 argument: locked ? "已锁定 2 倍速" : "已解锁，恢复 \(restoredSpeed)")
+                                 argument: locked ? "已锁定 \(speedPhrase(lockedSpeed))" : "已解锁，恢复 \(restoredSpeed)")
         }
         .task(id: unlockedMessage) {
             guard unlockedMessage != nil else { return }

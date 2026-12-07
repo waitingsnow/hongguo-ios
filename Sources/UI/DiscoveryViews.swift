@@ -1,6 +1,34 @@
 import SwiftUI
 import UIKit
 
+private struct CatalogColumns<Controls: View, Results: View>: View {
+    let spacing: CGFloat
+    @ViewBuilder var controls: Controls
+    @ViewBuilder var results: Results
+
+    var body: some View {
+        GeometryReader { geometry in
+            let wide = geometry.size.width >= 640 || (geometry.size.width >= 600 && geometry.size.width > geometry.size.height)
+            HStack(alignment: .top, spacing: 0) {
+                if wide {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: spacing) { controls }
+                            .padding(.horizontal, 16).padding(.vertical, 12)
+                    }.frame(width: min(340, geometry.size.width * 0.44))
+                    Divider()
+                }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: spacing) {
+                        if !wide { controls }
+                        results
+                    }
+                    .padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 24)
+                }
+            }
+        }
+    }
+}
+
 struct HomeView: View {
     @EnvironmentObject private var model: AppModel
     @EnvironmentObject private var library: LibraryStore
@@ -15,6 +43,7 @@ struct HomeView: View {
     /// 刷剧: the full-screen feed of the same list in the card layouts, kept across launches.
     @AppStorage("home.feedMode") private var feedMode = false
     private let feeds = [("guess", "推荐"), ("recommend", "热度精选"), ("latest", "最新短剧"), ("comic", "漫剧榜单")]
+    private var recentHistory: [LibraryEntry] { library.visibleHistory(owner: account.historyOwner, cloud: account.history) }
     private var gridDramas: [Drama] {
         let featuredCount = model.theme == .warm ? 1 : model.theme == .cards ? 3 : 0
         return Array(loader.dramas.dropFirst(featuredCount))
@@ -47,28 +76,31 @@ struct HomeView: View {
     }
 
     private var classicHome: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) {
-                HStack(spacing: 10) {
-                    Image("BrandLogo").resizable().scaledToFit().frame(width: 40, height: 40).accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) { Text("红果剧场").font(.title2.bold()).foregroundStyle(model.appearance.ink); Text("好故事，随时接着看").font(.caption).foregroundStyle(model.appearance.muted) }
-                    Spacer()
-                    feedModeButton
-                }
-                SearchEntry()
-                if let first = loader.dramas.first, model.appearance == .warm { featured(first) }
-                if !library.history.isEmpty { continueWatching }
-                feedSelector
-                if model.appearance == .cards && !loader.dramas.isEmpty { ranking }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: model.appearance == .warm ? 104 : 145), spacing: 12)], alignment: .leading, spacing: 20) {
-                    ForEach(gridDramas) { drama in NavigationLink { DetailView(drama: drama) } label: { DramaPoster(drama: drama) }.buttonStyle(.plain).accessibilityIdentifier("home.grid.\(drama.id)").onAppear { loader.itemAppeared(drama) { load() } } }
-                }
-                if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil {
-                    EmptyStateView(symbol: "sparkles.tv", title: canRequestFeed ? "这一页暂时没有剧集" : "账号待验证",
-                                   message: canRequestFeed ? "可以刷新，或切换上方的内容类型。" : "账号验证后可加载推荐，也可先浏览其他分类。")
-                }
-                if canRequestFeed { LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) } }
-            }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 24)
+        CatalogColumns(spacing: 22) {
+            HStack(spacing: 10) {
+                Image("BrandLogo").resizable().scaledToFit().frame(width: 40, height: 40).accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) { Text("红果剧场").font(.title2.bold()).foregroundStyle(model.appearance.ink); Text("好故事，随时接着看").font(.caption).foregroundStyle(model.appearance.muted) }
+                Spacer()
+                feedModeButton
+            }
+            SearchEntry()
+            if let first = loader.dramas.first, model.appearance == .warm {
+                featured(first).onAppear { loader.itemAppeared(first) { load() } }
+            }
+            if !recentHistory.isEmpty { continueWatching }
+        } results: {
+            feedSelector
+            if model.appearance == .cards && !loader.dramas.isEmpty {
+                ranking.onAppear { if let last = loader.dramas.prefix(3).last { loader.itemAppeared(last) { load() } } }
+            }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: model.appearance == .warm ? 104 : 145), spacing: 12)], alignment: .leading, spacing: 20) {
+                ForEach(gridDramas) { drama in NavigationLink { DetailView(drama: drama) } label: { DramaPoster(drama: drama) }.buttonStyle(.plain).accessibilityIdentifier("home.grid.\(drama.id)").onAppear { loader.itemAppeared(drama) { load() } } }
+            }
+            if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil {
+                EmptyStateView(symbol: "sparkles.tv", title: canRequestFeed ? "这一页暂时没有剧集" : "账号待验证",
+                               message: canRequestFeed ? "可以刷新，或切换上方的内容类型。" : "账号验证后可加载推荐，也可先浏览其他分类。")
+            }
+            if canRequestFeed { LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) } }
         }
         .scrollBounceBehavior(.always, axes: .vertical)
         .refreshable { await refresh() }
@@ -106,15 +138,15 @@ struct HomeView: View {
 
     private var continueWatching: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack { SectionHeading(title: "继续观看", subtitle: "本机"); NavigationLink("全部") { PlayHistoryView(startLocal: true) }.font(.caption).foregroundStyle(model.appearance.muted) }
+            HStack { SectionHeading(title: "继续观看", subtitle: account.historyOwner == nil ? "本机" : ""); NavigationLink("全部") { PlayHistoryView() }.font(.caption).foregroundStyle(model.appearance.muted) }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
-                    ForEach(Array(library.history.prefix(8))) { entry in
+                    ForEach(Array(recentHistory.prefix(8))) { entry in
                         LibraryDramaCard(drama: entry.drama, onResolved: library.updateDramaMetadata) { drama in
-                            Button { model.play(drama) { playbackRequest = $0 } } label: {
+                            Button { model.play(drama, resume: entry) { playbackRequest = $0 } } label: {
                                 HStack(spacing: 11) {
                                     PosterView(drama: drama, ratio: 0.8).frame(width: 57)
-                                    VStack(alignment: .leading, spacing: 7) { Text(drama.title).font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.ink).lineLimit(2); Text("第 \(entry.episodeIndex) 集 · \(timeLabel(entry.position))").font(.caption).foregroundStyle(model.appearance.muted); Label("接着看", systemImage: "play.fill").font(.caption.weight(.semibold)).foregroundStyle(model.appearance.accent) }.frame(maxWidth: .infinity, alignment: .leading)
+                                    VStack(alignment: .leading, spacing: 7) { Text(drama.title).font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.ink).lineLimit(2); Text(entry.progressLabel ?? "").font(.caption).foregroundStyle(model.appearance.muted); Label(entry.seriesCompleted ? "重看末集" : "接着看", systemImage: "play.fill").font(.caption.weight(.semibold)).foregroundStyle(model.appearance.accent) }.frame(maxWidth: .infinity, alignment: .leading)
                                 }.padding(12).frame(width: 264).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 16))
                             }.buttonStyle(.plain)
                         }
@@ -178,9 +210,9 @@ struct HomeView: View {
         if !reset, !inPlace, let guessPager, guessPager.owner == owner {
             pager = guessPager
         } else {
-            pager = GuessPager(owner: owner, previous: guessPager, history: .shared, historyKey: historyKey) {
-                try await AccountService.shared.guessBatch(owner: owner, cursor: $0)
-            }
+            pager = GuessPager(owner: owner, previous: guessPager, history: .shared, historyKey: historyKey,
+                               fetch: { try await AccountService.shared.guessBatch(owner: owner, cursor: $0) },
+                               direct: { try await AccountService.shared.guessBatch(owner: owner, cursor: $0, direct: true) })
         }
         return loader.load(reset: reset, inPlace: inPlace, refreshing: refreshing) { offset in
             let page = try await pager.next()
@@ -689,32 +721,31 @@ struct DiscoverView: View {
     private let genres = [("short_play", "短剧"), ("comic_series", "漫剧"), ("ai_series", "AI 剧")]
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                TabHeader(title: model.appearance == .immersive ? "剧场" : "发现") {
-                    CatalogRefreshButton(title: "刷新发现", busy: loader.isRefreshing, action: refresh) {
-                        HeaderIcon(symbol: "arrow.clockwise")
-                    }
+        CatalogColumns(spacing: 20) {
+            TabHeader(title: model.appearance == .immersive ? "剧场" : "发现") {
+                CatalogRefreshButton(title: "刷新发现", busy: loader.isRefreshing, action: refresh) {
+                    HeaderIcon(symbol: "arrow.clockwise")
                 }
-                HStack(spacing: 10) {
-                    SearchEntry(title: "搜索剧名或关键词")
-                    NavigationLink { RankView() } label: {
-                        Label("榜单", systemImage: "chart.bar.fill").font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.accent)
-                            .padding(.horizontal, 12).frame(minHeight: 44).background(model.appearance.surface, in: Capsule())
-                    }.buttonStyle(.plain).accessibilityLabel("榜单")
-                }
-                HStack(spacing: 10) { ForEach(genres, id: \.0) { value, name in ChoiceChip(title: name, selected: genre == value) { genre = value } }; Spacer(minLength: 0) }
-                Button { draft = selection; filtersVisible = true } label: {
-                    HStack(spacing: 12) { Image(systemName: "slider.horizontal.3").font(.title3); VStack(alignment: .leading, spacing: 4) { Text("筛选条件").font(.subheadline.weight(.semibold)); Text(selection.isEmpty ? "按题材、排序等条件查找" : "已应用 \(selection.count) 项条件").font(.caption).foregroundStyle(model.appearance.muted) }; Spacer(); Text("筛选").font(.subheadline.weight(.medium)); Image(systemName: "chevron.down").font(.caption) }.foregroundStyle(model.appearance.ink).padding(17).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 17))
-                }.buttonStyle(.plain)
-                if model.appearance == .cards {
-                    LazyVStack(spacing: 12) { ForEach(loader.dramas) { drama in DramaListRow(drama: drama).onAppear { loader.itemAppeared(drama) { load() } } } }
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: model.appearance == .immersive ? 100 : 140), spacing: 12)], spacing: 20) { ForEach(loader.dramas) { drama in NavigationLink { DetailView(drama: drama) } label: { DramaPoster(drama: drama) }.buttonStyle(.plain).onAppear { loader.itemAppeared(drama) { load() } } } }
-                }
-                if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "line.3.horizontal.decrease.circle", title: "没有符合条件的剧集", message: "试试减少筛选条件，或切换内容类型。") }
-                LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
-            }.padding(.horizontal, 20).padding(.top, 8).padding(.bottom, 20)
+            }
+            HStack(spacing: 10) {
+                SearchEntry(title: "搜索剧名或关键词")
+                NavigationLink { RankView() } label: {
+                    Label("榜单", systemImage: "chart.bar.fill").font(.subheadline.weight(.semibold)).foregroundStyle(model.appearance.accent)
+                        .padding(.horizontal, 12).frame(minHeight: 44).background(model.appearance.surface, in: Capsule())
+                }.buttonStyle(.plain).accessibilityLabel("榜单")
+            }
+            HStack(spacing: 10) { ForEach(genres, id: \.0) { value, name in ChoiceChip(title: name, selected: genre == value) { genre = value } }; Spacer(minLength: 0) }
+            Button { draft = selection; filtersVisible = true } label: {
+                HStack(spacing: 12) { Image(systemName: "slider.horizontal.3").font(.title3); VStack(alignment: .leading, spacing: 4) { Text("筛选条件").font(.subheadline.weight(.semibold)); Text(selection.isEmpty ? "按题材、排序等条件查找" : "已应用 \(selection.count) 项条件").font(.caption).foregroundStyle(model.appearance.muted) }; Spacer(); Text("筛选").font(.subheadline.weight(.medium)); Image(systemName: "chevron.down").font(.caption) }.foregroundStyle(model.appearance.ink).padding(17).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 17))
+            }.buttonStyle(.plain)
+        } results: {
+            if model.appearance == .cards {
+                LazyVStack(spacing: 12) { ForEach(loader.dramas) { drama in DramaListRow(drama: drama).onAppear { loader.itemAppeared(drama) { load() } } } }
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: model.appearance == .immersive ? 100 : 140), spacing: 12)], spacing: 20) { ForEach(loader.dramas) { drama in NavigationLink { DetailView(drama: drama) } label: { DramaPoster(drama: drama) }.buttonStyle(.plain).onAppear { loader.itemAppeared(drama) { load() } } } }
+            }
+            if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "line.3.horizontal.decrease.circle", title: "没有符合条件的剧集", message: "试试减少筛选条件，或切换内容类型。") }
+            LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
         }
             .scrollBounceBehavior(.always, axes: .vertical)
             .refreshable { await refresh() }
@@ -810,37 +841,60 @@ struct SearchView: View {
     @StateObject private var loader = CatalogLoader()
     @State private var query = ""
     @State private var submitted = ""
+    @State private var initialSearchPending: Bool
     @State private var suggestions: [String] = []
     @State private var didFocusOnEntry = false
     @FocusState private var focused: Bool
+    init(initialQuery: String = "") {
+        let term = initialQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        _query = State(initialValue: term)
+        _submitted = State(initialValue: term)
+        _initialSearchPending = State(initialValue: !term.isEmpty)
+        _didFocusOnEntry = State(initialValue: !term.isEmpty)
+    }
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 10) {
-                    HStack { Image(systemName: "magnifyingglass").foregroundStyle(model.appearance.muted); TextField("搜索剧名或关键词", text: $query).submitLabel(.search).focused($focused).onSubmit(submit); if !query.isEmpty { Button { query = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(model.appearance.muted) }.accessibilityLabel("清空搜索词") } }.padding(13).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
-                    Button("搜索", action: submit).font(.subheadline.bold()).disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).buttonStyle(.borderedProminent).tint(model.appearance.accent)
-                }
-                if !suggestions.isEmpty {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(suggestions, id: \.self) { suggestion in
-                            Button { query = suggestion; submit() } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "magnifyingglass").font(.footnote).foregroundStyle(model.appearance.muted)
-                                    Text(suggestion).font(.subheadline).foregroundStyle(model.appearance.ink).lineLimit(1)
-                                    Spacer(minLength: 0)
-                                }.frame(minHeight: 44).contentShape(Rectangle())
-                            }.buttonStyle(.plain)
+        CatalogColumns(spacing: 18) {
+            HStack(spacing: 10) {
+                HStack {
+                    Image(systemName: "magnifyingglass").foregroundStyle(model.appearance.muted)
+                    TextField("搜索剧名或关键词", text: $query)
+                        .submitLabel(.search).focused($focused).onSubmit(submit)
+                        .task {
+                            guard !didFocusOnEntry else { return }
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            didFocusOnEntry = true
+                            focused = true
                         }
-                    }.padding(.horizontal, 12).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
-                }
-                if submitted.isEmpty { EmptyStateView(symbol: "magnifyingglass", title: "寻找你的下一部好剧", message: "输入剧名或关键词，发现喜欢的故事。") }
-                else {
-                    SectionHeading(title: "“\(submitted)”的结果", subtitle: "\(loader.dramas.count) 部")
-                    LazyVStack(spacing: 12) { ForEach(loader.dramas) { drama in DramaListRow(drama: drama).onAppear { loader.itemAppeared(drama) { load() } } } }
-                    if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "doc.text.magnifyingglass", title: "没有找到相关短剧", message: "换一个关键词再试试。") }
-                    LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
-                }
-            }.padding(20)
+                    if !query.isEmpty {
+                        Button { query = "" } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(model.appearance.muted)
+                        }.accessibilityLabel("清空搜索词")
+                    }
+                }.padding(13).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
+                Button("搜索", action: submit).font(.subheadline.bold()).disabled(query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty).buttonStyle(.borderedProminent).tint(model.appearance.accent)
+            }
+            if !suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(suggestions, id: \.self) { suggestion in
+                        Button { query = suggestion; submit() } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "magnifyingglass").font(.footnote).foregroundStyle(model.appearance.muted)
+                                Text(suggestion).font(.subheadline).foregroundStyle(model.appearance.ink).lineLimit(1)
+                                Spacer(minLength: 0)
+                            }.frame(minHeight: 44).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                }.padding(.horizontal, 12).background(model.appearance.surface, in: RoundedRectangle(cornerRadius: 14))
+            }
+        } results: {
+            if submitted.isEmpty { EmptyStateView(symbol: "magnifyingglass", title: "寻找你的下一部好剧", message: "输入剧名或关键词，发现喜欢的故事。") }
+            else {
+                SectionHeading(title: "“\(submitted)”的结果", subtitle: "\(loader.dramas.count) 部")
+                LazyVStack(spacing: 12) { ForEach(loader.dramas) { drama in DramaListRow(drama: drama).onAppear { loader.itemAppeared(drama) { load() } } } }
+                if loader.dramas.isEmpty && !loader.isLoading && loader.error == nil { EmptyStateView(symbol: "doc.text.magnifyingglass", title: "没有找到相关短剧", message: "换一个关键词再试试。") }
+                LoadMoreView(loader: loader) { load(reset: loader.dramas.isEmpty) }
+            }
         }.scrollBounceBehavior(.always, axes: .vertical)
             .refreshable { await refresh() }
             .overlay(alignment: .top) { CatalogRefreshError(message: loader.refreshError) }
@@ -856,9 +910,10 @@ struct SearchView: View {
                 }
             }
             .onAppear {
-                guard !didFocusOnEntry else { return }
-                didFocusOnEntry = true
-                focused = true
+                if initialSearchPending {
+                    initialSearchPending = false
+                    load(reset: true)
+                }
             }
             // Optional help while typing: a failure simply shows no suggestions.
             .task(id: query) {

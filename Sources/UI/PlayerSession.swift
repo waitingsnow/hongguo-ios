@@ -37,6 +37,8 @@ final class PlayerSession: ObservableObject {
     @Published private(set) var holding = false
     @Published private(set) var speedLocked = false
     @Published private(set) var endMessage: String?
+    /// Transient notice shown once when a manually selected 清晰度 fell back to the closest available rendition.
+    @Published private(set) var qualityNotice: String?
     @Published private(set) var sleepTimerLabel = "关闭"
     @Published private(set) var pausedBySleepTimer = false
     let didPausePlayback = PassthroughSubject<Void, Never>()
@@ -48,6 +50,9 @@ final class PlayerSession: ObservableObject {
     @Published var scrubbing = false
     @Published var previewPosition: Double = 0
     private var requestTask: Task<Void, Never>?
+    private var qualityNoticeTask: Task<Void, Never>?
+    /// The 清晰度 the user just picked by hand; the next opened episode reports whether it had to fall back.
+    private var qualityToCheck: VideoQuality?
     private var frameTask: Task<Void, Never>?
     private var seasonTask: Task<Void, Never>?
     private var seasonOpening: Task<Void, Never>?
@@ -93,6 +98,14 @@ final class PlayerSession: ObservableObject {
     private let requestID: UUID
     private let initialPosition: Double
     private let accountToken: UUID
+    private let historyOwner: String?
+    /// Where this session's progress goes. It is nil when the account changed since the player opened.
+    private var historyStore: LibraryStore? {
+        guard historyOwner == AccountService.shared.historyOwner,
+              historyOwner == nil || accountToken == AccountService.shared.playbackToken,
+              recordsLocalHistory || historyOwner != nil else { return nil }
+        return app.library.historyStore(for: historyOwner)
+    }
     var episode: Episode { detail.episodes[index] }
 
     init(request: PlaybackRequest, app: AppModel) {
@@ -105,6 +118,7 @@ final class PlayerSession: ObservableObject {
         lookahead = request.handoff?.lookahead ?? PlaybackLookahead()
         quality = app.quality
         accountToken = AccountService.shared.playbackToken
+        historyOwner = AccountService.shared.historyOwner
         speedLocked = request.handoff?.speedLocked ?? false
         transitionFrame = request.handoff?.displayedFrame ?? PlaybackLookahead.frame(PlaybackTarget(detail, index: index, quality: quality))
         request.handoff?.displayedFrame = nil
@@ -213,7 +227,7 @@ final class PlayerSession: ObservableObject {
         didPausePlayback.send()
     }
 
-    func load(index target: Int, startAt: Double? = nil, recovering: Bool = false) {
+    func load(index target: Int, startAt: Double? = nil, recovering: Bool = false, autoPlay: Bool = true) {
         guard detail.episodes.indices.contains(target), !stopped, !pauseIfSleepTimerExpired(), !pausedBySleepTimer else { return }
         adoptQueuedEpisodeIfNeeded()
         cancelSeasonAdvance()
@@ -230,7 +244,9 @@ final class PlayerSession: ObservableObject {
         transitionFrame = PlaybackLookahead.frame(destination)
         detachItem(keeping: queuedNext)
         if target != index, stopsAtEpisodeEnd { clearSleepTimer() }
-        pausedByRequest = false
+        pausedByRequest = !autoPlay
+        let checkedQuality = qualityToCheck
+        qualityToCheck = nil
         if !recovering { recoveries = 0 }
         index = target; playID = UUID(); quality = chosen
         let ticket = playID
@@ -242,7 +258,7 @@ final class PlayerSession: ObservableObject {
             }
         }
         let saved = startAt ?? sessionPositions[nextEpisode.id]
-            ?? (recordsLocalHistory ? app.library.position(for: detail.drama.id, episodeID: nextEpisode.id) : nil) ?? 0
+            ?? historyStore?.position(for: detail.drama.id, episodeID: nextEpisode.id) ?? 0
         positioning = false
         position = saved; duration = 0; previewPosition = saved
         preparing = true; stage = "正在准备播放"; progress = 0; error = nil
@@ -255,6 +271,10 @@ final class PlayerSession: ObservableObject {
                     let task = attempt == 0 ? opening : self.lookahead.claim(destination)
                     let episode = try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
                     guard self.playID == ticket, !self.stopped, !Task.isCancelled else { return }
+                    if let checkedQuality,
+                       let notice = PlaybackQuality.fallbackNotice(requested: checkedQuality.rawValue, actualDefinition: episode.definition) {
+                        self.showQualityNotice(notice)
+                    }
                     self.install(episode: episode, startAt: saved, ticket: ticket)
                     return
                 } catch {
@@ -443,10 +463,10 @@ final class PlayerSession: ObservableObject {
     }
 
     private func recordFirstFrame() {
-        guard recordsLocalHistory, let player else { return }
+        guard let historyStore, let player else { return }
         let value = player.currentTime().seconds
-        app.library.record(drama: detail.drama, episode: episode, position: value.isFinite ? max(0, value) : position)
-        app.library.flush()
+        historyStore.record(drama: detail.drama, episode: episode, position: value.isFinite ? max(0, value) : position)
+        historyStore.flush()
     }
 
     func firstFrame(for item: AVPlayerItem) -> UUID? {
@@ -504,11 +524,12 @@ final class PlayerSession: ObservableObject {
         guard scrubbing else { return }
         if commit, abs(previewPosition - start) > 0.2 { setSeeking(false) } else { scrubbing = false }
     }
-    var playbackSpeed: Float { holding || speedLocked ? 2 : app.speed }
+    var holdSpeed: Float { PlaybackSpeed.holdRate(for: app.speed) }
+    var playbackSpeed: Float { holding || speedLocked ? holdSpeed : app.speed }
     var canLockSpeed: Bool { isPlaying && rendered && !scrubbing && !speedLocked }
 
     func setSpeed(_ speed: Float) {
-        app.speed = speed
+        app.speed = PlaybackSpeed.normalize(speed)
         holding = false
         speedLocked = false
         applyPlaybackSpeed()
@@ -530,7 +551,19 @@ final class PlayerSession: ObservableObject {
     func setQuality(_ value: VideoQuality) {
         app.quality = value
         guard value != quality, !stopped else { return }
-        load(index: index, startAt: position)
+        let keepsPlaying = finished || isPlaying || buffering || (player?.rate ?? 0) > 0 || preparing
+        qualityToCheck = value
+        load(index: index, startAt: finished ? 0 : position, autoPlay: keepsPlaying)
+    }
+
+    private func showQualityNotice(_ text: String) {
+        qualityNoticeTask?.cancel()
+        qualityNotice = text
+        qualityNoticeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.6))
+            guard !Task.isCancelled else { return }
+            self?.qualityNotice = nil
+        }
     }
     func beginHold() { guard canLockSpeed, !holding else { return }; holding = true; applyPlaybackSpeed(); Haptics.holdSpeedBegan() }
     func endHold() { guard holding else { return }; holding = false; applyPlaybackSpeed() }
@@ -609,7 +642,10 @@ final class PlayerSession: ObservableObject {
         let itemDuration = currentPlaybackItem?.duration.seconds ?? 0
         let total = itemDuration.isFinite && itemDuration > 0 ? itemDuration : duration
         if rendered { AccountService.shared.observePlayback(drama: detail.drama, episode: episode, position: total, duration: total, token: accountToken, force: true) }
-        if recordsLocalHistory { app.library.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: 0); app.library.flush() }
+        if let historyStore {
+            historyStore.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: 0, completed: true)
+            historyStore.flush()
+        }
     }
 
     @discardableResult
@@ -768,9 +804,9 @@ final class PlayerSession: ObservableObject {
         let value = player?.currentTime().seconds ?? position
         let current = value.isFinite ? max(0, value) : position
         sessionPositions[episode.id] = current
-        if recordsLocalHistory {
-            app.library.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: current)
-            if flush { app.library.flush() }
+        if let historyStore {
+            historyStore.updatePosition(dramaID: detail.drama.id, episodeID: episode.id, position: current)
+            if flush { historyStore.flush() }
         }
         AccountService.shared.observePlayback(drama: detail.drama, episode: episode, position: current, duration: duration, token: accountToken, force: flush)
         lastSave = Date()
@@ -809,6 +845,7 @@ final class PlayerSession: ObservableObject {
         adoptQueuedEpisodeIfNeeded()
         saveProgress(flush: true); stopped = true; onSlide = nil; onSeasonPlayback = nil
         autoNextObservation = nil
+        qualityNoticeTask?.cancel(); qualityNoticeTask = nil; qualityNotice = nil
         clearSleepTimer()
         cancelSeasonAdvance()
         resumeAfterInterruption = false; preparing = false; scrubbing = false; pausedBySleepTimer = false

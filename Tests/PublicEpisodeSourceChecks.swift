@@ -48,7 +48,7 @@ private class GuestPlaybackProtocol: URLProtocol, @unchecked Sendable {
             respond(Data(#"{"code":0,"device_id_str":"1111111111111111","install_id_str":"2222222222222222"}"#.utf8))
         } else if url.absoluteString.hasPrefix(PlaybackRegistration.activateURL) {
             respond(Data("{}".utf8))
-        } else if url.path == URL(string: DramaAPI.mobileVideoURL)?.path {
+        } else if url.path == URL(string: DramaAPI.MultiModelRoute.player.url)?.path {
             respond(mobileBody)
         } else if url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) ==
                     DramaAPI.singleVideoPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")) {
@@ -61,7 +61,8 @@ private class GuestPlaybackProtocol: URLProtocol, @unchecked Sendable {
                 client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
             }
         } else {
-            precondition(url.host == DramaAPI.playbackHost || url.host == DramaAPI.playbackRetryHost)
+            let appHosts = [DramaAPI.playbackHost, DramaAPI.playbackRetryHost, "api5-normal-sinfonlinea.fqnovel.com"]
+            precondition(appHosts.contains(url.host ?? ""))
             respond(Data())
         }
     }
@@ -112,6 +113,7 @@ private final class AppQualityProtocol: GuestPlaybackProtocol, @unchecked Sendab
 }
 
 func checkPublicEpisodes(resources: URL) async throws {
+    try checkCommunityCatalog()
     let series = GuestFixture.series, episode = GuestFixture.open, locked = GuestFixture.locked
     func rejected(_ operation: () throws -> Void) {
         do { try operation(); preconditionFailure("Ineligible public episode was accepted") }
@@ -173,4 +175,48 @@ func checkPublicEpisodes(resources: URL) async throws {
         precondition(app.shortSide == quality.shortSide && app.expectedDuration == nil)
     }
     print("PASS public playback: guest eligibility, upstream duration, app disconnect, captcha, backoff and quality preference")
+}
+
+private func checkCommunityCatalog() throws {
+    func actor(_ id: String, _ name: String) -> [String: Any] {
+        ["user_info": ["user_id": id, "base_info": ["user_name": name, "user_avatar": "http://example.com/actor.jpg"]]]
+    }
+    let people = [actor("", "无编号"), actor("999", "林夏"), actor("999", "林夏")]
+    let selected: [String: Any] = [
+        "is_selected": true, "selector_item_id": "ranklist_celebrity",
+        "sub_cell_selector": ["outer_row": ["items": [["is_selected": true, "selector_item_id": ActorBoard.starlight.rawValue]]]]
+    ]
+    let view: [String: Any] = ["cell_selector": ["outer_row": ["items": [selected]]], "cell_data": [["ugc_user_data": people]]]
+    let response: [String: Any] = ["code": 0, "data": ["cell_view": view, "has_more": true, "next_offset": 40]]
+    let cursor = ActorRankCursor(offset: 20, sessionID: "previous")
+    let actors = try CommunityCatalog.actorPage(response, board: .starlight, cursor: cursor)
+    precondition(actors.actors.count == 1 && actors.actors[0].rank == 22 && actors.actors[0].avatar?.scheme == "https")
+    precondition(actors.next == ActorRankCursor(offset: 40, sessionID: "previous"))
+    let wrongBoard = try? CommunityCatalog.actorPage(response, board: .drama, cursor: cursor)
+    precondition(wrongBoard == nil)
+    let emptyBoard = try CommunityCatalog.actorPage(["code": 0, "data": ["cell_view": [:], "has_more": false, "next_offset": 0]],
+                                                    board: .starlight, cursor: nil)
+    precondition(emptyBoard.actors.isEmpty && emptyBoard.next == nil)
+    let refusal = try? CommunityCatalog.actorPage(["code": 403, "data": [:]], board: .drama, cursor: nil)
+    precondition(refusal == nil)
+
+    let seriesID = "7111111"
+    let review: [String: Any] = ["comment_id": "101", "group_id": seriesID, "text": #"[{"text":"好"},{"content":"看"}]"#,
+                                 "score": 8.5, "digg_count": 2, "create_timestamp": 1_700_000_000_000]
+    var other = review
+    other["comment_id"] = "102"
+    other["group_id"] = "7222222"
+    var hidden = review
+    hidden["status"] = 2
+    let data: [String: Any] = ["comment": [review, review, other, hidden], "comment_cnt": "24",
+                               "book_info": ["score": "9.3"], "has_more": true, "next_offset": 20]
+    let page = try CommunityCatalog.reviewPage(["code": 0, "data": data], seriesID: seriesID, offset: 0)
+    precondition(page.reviews.count == 1 && page.reviews[0].text == "好看" && page.reviews[0].likes == 2)
+    precondition(page.reviews[0].date?.timeIntervalSince1970 == 1_700_000_000 && page.reviews[0].score == 8.5)
+    precondition(page.total == 24 && page.averageScore == 9.3 && page.nextOffset == 20)
+    let stale = try CommunityCatalog.reviewPage(["code": 0, "data": data], seriesID: seriesID, offset: 20)
+    precondition(stale.nextOffset == nil)
+    let malformed = try? CommunityCatalog.reviewPage(["code": 0, "data": [:]], seriesID: seriesID, offset: 0)
+    precondition(malformed == nil)
+    print("PASS catalog: actor boards, rank cursors, reviews, scores, pagination and service errors")
 }

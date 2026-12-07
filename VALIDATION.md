@@ -1,5 +1,11 @@
 # iOS 验证记录
 
+## 上游 0.1.35 / build 36（2026-12-02）
+
+- 使用 iOS 27.2 SDK 生成无签名 arm64 iPhone IPA，最低 iOS 17。网络、媒体、渐进播放、账号规则、片单、更新及更新源离线测试通过。
+- `scripts/test-player-session.sh BOOTED_SIMULATOR_UDID` 在已启动的模拟器里用本地视频运行真实的 `PlayerSession`、`AVQueuePlayer` 和 `PlaybackLookahead`，实际执行 `test-playback-continuity.sh` 的三个探针。覆盖提前与迟到的播完通知、原生连播、画中画之外的队列推进时挂起、关闭自动连播与定时、预加载失败后的回退、取消的取源请求、播放器终止失败后的恢复、倍速与按住加速、播完记录、清晰度回退提示与暂停保持，以及关闭预加载时下一集只取片头。画中画系统窗口仍需 iPhone 真机验证。
+- macOS AVFoundation 实网渐进播放中，《万妖图录传第九季》第 46 集和《铁血信使》第 2 集均通过单集接口取得 1080p，在整集下载前解出首帧。各解出 90 帧视频及对应音频。《铁血信使》第 1 集有空响应和明确拒绝，未能稳定起播。未用个人账号测试。
+
 ## 0.1.35 / build 52
 
 - 2026-11-25 在专用 iOS 18.4 模拟器用 Release 版搜索《死亡游神》，从选集面板点第 417 集。页面显示「官网暂未向访客提供本集完整片源」及「重试」。用例复现了取源失败，该集未进入播放。同期读取官网第 2 集的游客页面，目录列出 500 集，`accessible_episode_cnt` 为 3。测试没有核验官网账号登录后的播放权限。[界面截图](build/playback-417-release52-proof/B1EB7AF7-1088-460E-B79E-9990000EF7B8.png) · [测试结果](build/playback-417-release52.xcresult)

@@ -62,7 +62,8 @@ final class FeedPreview: ObservableObject {
     private var periodic: Any?
     private var gestureSeekID = UUID()
     var position: Double { guard let seconds = player?.currentTime().seconds, seconds.isFinite else { return 0 }; return max(0, seconds) }
-    var playbackSpeed: Float { holding || speedLocked ? 2 : speed }
+    var holdSpeed: Float { PlaybackSpeed.holdRate(for: speed) }
+    var playbackSpeed: Float { holding || speedLocked ? holdSpeed : speed }
 
     func setScrolling(_ moving: Bool) {
         guard isScrolling != moving else { return }
@@ -245,7 +246,7 @@ final class FeedPreview: ObservableObject {
 
     func beginHold() {
         guard let player, rendered, !paused, !ended, !holding, !speedLocked else { return }
-        holding = true; player.rate = 2; Haptics.holdSpeedBegan()
+        holding = true; player.rate = holdSpeed; Haptics.holdSpeedBegan()
     }
     func endHold() {
         guard holding else { return }
@@ -376,7 +377,7 @@ struct FeedGestureView: View {
                 finishSeek: finishSeek
             )
             .overlay {
-                if isCurrent && preview.holding, let lockZone { SpeedLockTarget(zone: lockZone) }
+                if isCurrent && preview.holding, let lockZone { SpeedLockTarget(zone: lockZone, speed: preview.holdSpeed) }
                 if canSeek, let seekStart {
                     GeometryReader { geometry in
                         SeekDragBadge(target: seekTarget, duration: preview.duration, delta: seekTarget - seekStart)
@@ -386,12 +387,12 @@ struct FeedGestureView: View {
             }
             .accessibilityElement()
             .accessibilityLabel("预览视频")
-            .accessibilityValue(preview.speedLocked ? "已锁定 2 倍速" : "")
+            .accessibilityValue(preview.speedLocked ? "已锁定 \(speedPhrase(preview.holdSpeed))" : "")
             .accessibilityHint(preview.paused ? "继续播放预览" : "暂停播放预览")
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { if isCurrent { preview.toggle() } }
             .accessibilityActions {
-                if canLock { Button("锁定 2 倍速", action: preview.lockSpeed) }
+                if canLock { Button("锁定 \(speedPhrase(preview.holdSpeed))", action: preview.lockSpeed) }
                 if preview.speedLocked { Button("解锁倍速", action: preview.unlockSpeed) }
                 if canSeek {
                     Button("快退 10 秒") { preview.seek(to: preview.position - 10) }
@@ -399,7 +400,7 @@ struct FeedGestureView: View {
                 }
             }
             .overlay(alignment: .topTrailing) {
-                SpeedLockStatus(locked: preview.speedLocked, restoredSpeed: restoredSpeed,
+                SpeedLockStatus(locked: preview.speedLocked, restoredSpeed: restoredSpeed, lockedSpeed: preview.holdSpeed,
                                 identifier: "feed.speedUnlock", unlock: preview.unlockSpeed)
                     .padding(.top, picture?.maxY ?? statusTopInset).padding(.trailing, statusTrailingInset)
             }

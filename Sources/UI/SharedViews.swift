@@ -75,17 +75,34 @@ struct PlaybackPictureLayout {
         canvas.height - insets.bottom - context.interactionColumnBottom - (3 * InteractionButtonIcon.buttonSize + 2 * context.interactionSpacing)
     }
 
-    func danmakuInsets(around picture: CGRect?) -> EdgeInsets {
+    func danmakuInsets(around picture: CGRect?) -> EdgeInsets { danmakuZone(around: picture).insets }
+
+    /// Where the danmaku band sits, plus how much height it may use before it reaches the picture or the controls.
+    /// `reference` is the height that the 屏占比 setting is a share of: the picture, or the whole safe canvas.
+    func danmakuZone(around picture: CGRect?) -> DanmakuZone {
         let defaultTop: CGFloat = 68
-        guard let picture else { return EdgeInsets(top: defaultTop, leading: 0, bottom: 0, trailing: 0) }
+        let safeCanvas = canvas.height - insets.top - insets.bottom
+        guard let picture else {
+            return DanmakuZone(insets: EdgeInsets(top: defaultTop, leading: 0, bottom: 0, trailing: 0),
+                               reference: safeCanvas, room: safeCanvas - defaultTop - context.footer)
+        }
         let laneSpace: CGFloat = 92
         let below = picture.maxY + context.accessoryRoom
         let top: CGFloat
-        if picture.minY - (insets.top + defaultTop) >= laneSpace { top = defaultTop }
-        else if canvas.height - insets.bottom - context.footer - below >= laneSpace { top = below - insets.top }
-        else { top = max(defaultTop, picture.minY - insets.top + 8) }
+        let room: CGFloat
+        if picture.minY - (insets.top + defaultTop) >= laneSpace {
+            top = defaultTop
+            room = picture.minY - (insets.top + defaultTop)
+        } else if canvas.height - insets.bottom - context.footer - below >= laneSpace {
+            top = below - insets.top
+            room = canvas.height - insets.bottom - context.footer - below
+        } else {
+            top = max(defaultTop, picture.minY - insets.top + 8)
+            room = laneSpace
+        }
         let overlapsColumn = !overlapsInteractionColumn(picture) && insets.top + top + laneSpace > interactionColumnTop
-        return EdgeInsets(top: top, leading: 0, bottom: 0, trailing: overlapsColumn ? 64 : 0)
+        return DanmakuZone(insets: EdgeInsets(top: top, leading: 0, bottom: 0, trailing: overlapsColumn ? 64 : 0),
+                           reference: picture.height, room: room)
     }
 }
 
@@ -194,7 +211,7 @@ struct PlaybackEpisodeStrip: View {
 
 struct PosterView: View {
     let drama: Drama
-    var ratio: CGFloat = 0.72
+    var ratio: CGFloat = 0.7
     var body: some View {
         RemoteImage(address: drama.coverURL) {
             ZStack {
@@ -306,12 +323,14 @@ struct ChoiceChip: View {
     }
 }
 
-/// 长按 2× 的屏幕提示,沉浸信息流与全屏播放器共用;按住期间显示,松手淡出。
+/// 长按临时加速的屏幕提示，沉浸信息流与全屏播放器共用；按住期间显示，松手淡出。
 struct HoldSpeedBadge: View {
+    var speed: Float = 2
     var body: some View {
-        Label("2× 临时加速中", systemImage: "forward.fill").font(.caption.bold()).foregroundStyle(.white)
+        let label = PlaybackSpeed.label(speed)
+        Label("\(label) 临时加速中", systemImage: "forward.fill").font(.caption.bold()).foregroundStyle(.white)
             .padding(.horizontal, 13).padding(.vertical, 8).background(.black.opacity(0.5), in: Capsule())
-            .accessibilityElement(children: .combine).accessibilityLabel("2× 临时加速播放中")
+            .accessibilityElement(children: .combine).accessibilityLabel("\(label) 临时加速播放中")
     }
 }
 
