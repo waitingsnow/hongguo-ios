@@ -72,7 +72,7 @@ struct PlaybackPictureLayout {
     }
 
     private var interactionColumnTop: CGFloat {
-        canvas.height - insets.bottom - context.interactionColumnBottom - (3 * InteractionButtonIcon.countedHeight + 2 * context.interactionSpacing)
+        canvas.height - insets.bottom - context.interactionColumnBottom - (3 * InteractionButtonIcon.buttonSize + 2 * context.interactionSpacing)
     }
 
     func danmakuInsets(around picture: CGRect?) -> EdgeInsets {
@@ -126,53 +126,26 @@ struct FollowDramaButton: View {
     }
 }
 
-struct InteractionButtonIcon: UIViewRepresentable {
-    private static let symbolHeight: CGFloat = 24
-    private static let countFont = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-    private static let labelSpacing: CGFloat = 3
-    private static let verticalPadding: CGFloat = 10
-    static var countedHeight: CGFloat { symbolHeight + labelSpacing + ceil(countFont.lineHeight) + 2 * verticalPadding }
+struct InteractionButtonIcon: View {
+    static let buttonSize: CGFloat = 44
     let symbol: String
     let count: Int?
+    var lowerBound = false
 
-    final class IconStack: UIStackView {
-        let icon = UIImageView()
-        let number = UILabel()
-    }
-
-    func makeUIView(context: Context) -> IconStack {
-        let stack = IconStack()
-        stack.axis = .vertical
-        stack.alignment = .center
-        stack.spacing = Self.labelSpacing
-        stack.isLayoutMarginsRelativeArrangement = true
-        stack.insetsLayoutMarginsFromSafeArea = false
-        stack.directionalLayoutMargins = .init(top: Self.verticalPadding, leading: 0, bottom: Self.verticalPadding, trailing: 0)
-        stack.icon.contentMode = .scaleAspectFit
-        stack.icon.tintColor = .white
-        stack.icon.preferredSymbolConfiguration = .init(pointSize: 20, weight: .semibold)
-        stack.number.font = Self.countFont
-        stack.number.textColor = .white
-        stack.number.adjustsFontSizeToFitWidth = true
-        stack.number.minimumScaleFactor = 0.7
-        stack.number.textAlignment = .center
-        stack.addArrangedSubview(stack.icon)
-        stack.addArrangedSubview(stack.number)
-        stack.icon.heightAnchor.constraint(equalToConstant: Self.symbolHeight).isActive = true
-        stack.number.widthAnchor.constraint(lessThanOrEqualToConstant: 44).isActive = true
-        stack.accessibilityElementsHidden = true
-        stack.isUserInteractionEnabled = false
-        return stack
-    }
-
-    func updateUIView(_ stack: IconStack, context: Context) {
-        stack.icon.image = UIImage(systemName: symbol)
-        stack.number.text = count.map(Self.countLabel)
-        stack.number.isHidden = count == nil
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView: IconStack, context: Context) -> CGSize? {
-        CGSize(width: 44, height: ceil(uiView.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).height))
+    var body: some View {
+        Image(systemName: symbol)
+            .font(.system(size: 20, weight: .semibold))
+            .offset(x: -3, y: -2)
+            .frame(width: Self.buttonSize, height: Self.buttonSize)
+            .overlay(alignment: .bottomTrailing) {
+                Text(verbatim: count.map { Self.countLabel($0) + (lowerBound ? "+" : "") } ?? "—")
+                    .font(.system(size: 9, weight: .bold).monospacedDigit())
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .padding(.horizontal, 2).padding(.vertical, 1)
+                    .background(.black.opacity(0.78), in: Capsule())
+                    .padding(.bottom, 7).padding(.trailing, 1)
+            }
+            .foregroundStyle(.white).contentShape(Rectangle())
     }
 
     private static func countLabel(_ count: Int) -> String {

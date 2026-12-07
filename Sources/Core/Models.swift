@@ -37,15 +37,17 @@ struct DramaDetail: Codable, Sendable {
     let drama: Drama
     let episodes: [Episode]
     let cast: [CastMember]
+    let favoriteCount: Int?
 
     private enum CodingKeys: String, CodingKey {
-        case drama, episodes, cast
+        case drama, episodes, cast, favoriteCount
     }
 
-    init(drama: Drama, episodes: [Episode], cast: [CastMember] = []) {
+    init(drama: Drama, episodes: [Episode], cast: [CastMember] = [], favoriteCount: Int? = nil) {
         self.drama = drama
         self.episodes = episodes
         self.cast = cast
+        self.favoriteCount = favoriteCount
     }
 
     init(from decoder: Decoder) throws {
@@ -53,6 +55,7 @@ struct DramaDetail: Codable, Sendable {
         drama = try values.decode(Drama.self, forKey: .drama)
         episodes = try values.decode([Episode].self, forKey: .episodes)
         cast = try values.decodeIfPresent([CastMember].self, forKey: .cast) ?? []
+        favoriteCount = try values.decodeIfPresent(Int.self, forKey: .favoriteCount)
     }
 }
 

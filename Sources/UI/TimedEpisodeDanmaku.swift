@@ -10,20 +10,16 @@ struct TimedEpisodeDanmaku: View {
     @AppStorage(CommentDanmakuPreference.fontSizeKey) private var fontSize: CommentDanmakuPreference.FontSize = .standard
     @AppStorage(CommentDanmakuPreference.scrollSpeedKey) private var scrollSpeed: CommentDanmakuPreference.ScrollSpeed = .standard
     @State private var timeline = TimedDanmakuTimeline()
-    @State private var playing = false
-    @State private var discontinuity = 0
 
     var body: some View {
         let font = UIFont.systemFont(ofSize: fontSize.points, weight: .semibold)
         let laneHeight = fontSize.points + 11
         GeometryReader { geometry in
-            TimelineView(.animation(minimumInterval: reduceMotion ? 0.1 : nil, paused: !playing)) { _ in
+            DanmakuAnimation(player: player, minimumInterval: reduceMotion ? 0.1 : nil,
+                             speed: scrollSpeed.multiplier) { frame in
                 let labels = timeline.frame(
-                    items: items, mediaTime: player.currentTime().seconds,
-                    hostTime: CACurrentMediaTime(), rate: Double(player.rate),
-                    playing: player.currentItem != nil && player.timeControlStatus == .playing,
-                    width: geometry.size.width, fontSize: fontSize.points, reduceMotion: reduceMotion,
-                    speed: scrollSpeed.multiplier
+                    items: items, playback: frame, width: geometry.size.width,
+                    fontSize: fontSize.points, reduceMotion: reduceMotion
                 ) { text in
                     ceil((text as NSString).size(withAttributes: [.font: font]).width)
                 }
@@ -38,36 +34,180 @@ struct TimedEpisodeDanmaku: View {
                     }
                 }
             }
-            .id(discontinuity)
         }
         .frame(height: laneHeight * CGFloat(reduceMotion ? 1 : TimedDanmakuTimeline.laneCount) + 2)
         .clipped()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .onAppear { realign() }
-        .onChange(of: player) { _, _ in realign() }
-        .onReceive(player.publisher(for: \.currentItem, options: [.new]).receive(on: DispatchQueue.main)) { _ in
-            realign()
+    }
+}
+
+struct DanmakuAnimation<Content: View>: View {
+    let player: AVPlayer
+    let minimumInterval: TimeInterval?
+    let speed: Double
+    @ViewBuilder let content: (DanmakuPlaybackClock.Frame) -> Content
+
+    @State private var clock = DanmakuPlaybackClock()
+    @State private var playing = false
+    @State private var alignment = 0
+
+    var body: some View {
+        ZStack {
+            TimelineView(.animation(minimumInterval: minimumInterval, paused: !playing)) { _ in
+                content(clock.frame(mediaTime: player.currentTime().seconds, hostTime: CACurrentMediaTime(),
+                                    rate: Double(player.rate), speed: speed,
+                                    playing: playing && player.currentItem != nil && player.timeControlStatus == .playing))
+            }
+            .id(alignment)
+        }
+        .onAppear { updateSource() }
+        .onChange(of: player) { _, _ in updateSource() }
+        .onReceive(player.publisher(for: \.currentItem, options: [.initial, .new])
+            .removeDuplicates { $0 === $1 }.receive(on: DispatchQueue.main)) { item in
+            guard item === player.currentItem else { return }
+            updateSource()
         }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemTimeJumped).receive(on: DispatchQueue.main)) { event in
             guard let item = event.object as? AVPlayerItem, item === player.currentItem else { return }
-            realign()
+            updateSource()
+            if clock.timeJumped(to: item.currentTime().seconds, hostTime: CACurrentMediaTime(), rate: runningRate, speed: speed) {
+                alignment &+= 1
+            }
         }
-        .onReceive(player.publisher(for: \.timeControlStatus).removeDuplicates().receive(on: DispatchQueue.main)) { status in
-            if status != .playing { timeline.freeze() }
+        .onReceive(player.publisher(for: \.timeControlStatus).removeDuplicates()
+            .map { status in
+                let item = player.currentItem
+                return (status, item, item?.currentTime().seconds ?? .nan, CACurrentMediaTime())
+            }
+            .receive(on: DispatchQueue.main)) { status, item, time, hostTime in
+            guard item === player.currentItem else { return }
+            if status != .playing { clock.freeze(at: time, hostTime: hostTime) }
             playing = status == .playing
         }
     }
 
-    private func realign() {
-        timeline.reset(at: player.currentTime().seconds)
+    private func updateSource() {
+        let item = player.currentItem
+        guard clock.updateSource(player: ObjectIdentifier(player), item: item.map(ObjectIdentifier.init),
+                                 at: item?.currentTime().seconds ?? .nan, hostTime: CACurrentMediaTime(),
+                                 rate: runningRate, speed: speed) else { return }
         playing = player.timeControlStatus == .playing
-        discontinuity &+= 1
+        alignment &+= 1
+    }
+
+    private var runningRate: Double {
+        player.timeControlStatus == .playing ? Double(player.rate) : 0
     }
 }
 
-private final class TimedDanmakuTimeline {
-    struct Label {
+final class DanmakuPlaybackClock {
+    struct Frame {
+        let mediaTime: Double?
+        let elapsed: Double
+        let alignment: Int
+        let isAdvancing: Bool
+    }
+
+    private struct Sample {
+        let mediaTime: Double
+        let hostTime: Double
+        let rate: Double
+    }
+
+    private struct Source: Equatable {
+        let player: ObjectIdentifier
+        let item: ObjectIdentifier?
+    }
+
+    private var source: Source?
+    private var mediaTime: Double?
+    private var elapsed: Double = 0
+    private var alignment = 0
+    private var position: Sample?
+    private var needsBaseline = true
+
+    func updateSource(player: ObjectIdentifier, item: ObjectIdentifier?, at time: Double,
+                      hostTime: Double, rate: Double = 0, speed: Double) -> Bool {
+        let source = Source(player: player, item: item)
+        guard source != self.source else { return false }
+        self.source = source
+        realign(at: time, hostTime: hostTime, rate: rate, speed: speed)
+        return true
+    }
+
+    func timeJumped(to time: Double, hostTime: Double, rate: Double = 0, speed: Double) -> Bool {
+        guard Self.validTimes.contains(time), !isContinuous(at: time, hostTime: hostTime) else { return false }
+        realign(at: time, hostTime: hostTime, rate: rate, speed: speed)
+        return true
+    }
+
+    private func realign(at time: Double, hostTime: Double, rate: Double, speed: Double) {
+        mediaTime = Self.validTimes.contains(time) ? time : nil
+        position = mediaTime.map { Sample(mediaTime: $0, hostTime: hostTime, rate: max(0, rate)) }
+        elapsed = (mediaTime ?? 0) * speed
+        alignment &+= 1
+        freeze()
+    }
+
+    func freeze() {
+        needsBaseline = true
+    }
+
+    func freeze(at time: Double, hostTime: Double) {
+        if let position, position.rate > 0, hostTime >= position.hostTime {
+            let normalStop = isContinuous(at: time, hostTime: hostTime)
+            self.position = Sample(mediaTime: normalStop ? time : position.mediaTime, hostTime: hostTime, rate: 0)
+        }
+        freeze()
+    }
+
+    func frame(mediaTime time: Double, hostTime: Double, rate: Double, speed: Double, playing: Bool) -> Frame {
+        guard Self.validTimes.contains(time) else {
+            freeze()
+            return snapshot()
+        }
+        if mediaTime == nil { realign(at: time, hostTime: hostTime, rate: playing ? rate : 0, speed: speed) }
+        guard playing, rate.isFinite, rate > 0 else {
+            freeze()
+            return snapshot()
+        }
+
+        let previous = needsBaseline ? nil : position
+        let current = Sample(mediaTime: time, hostTime: hostTime, rate: rate)
+        position = current
+        needsBaseline = false
+        guard let previous else { return snapshot() }
+        let mediaDelta = time - previous.mediaTime
+        let hostDelta = max(0, hostTime - previous.hostTime)
+        if mediaDelta < 0 || mediaDelta > hostDelta * max(rate, previous.rate) + 0.25 {
+            realign(at: time, hostTime: hostTime, rate: rate, speed: speed)
+            needsBaseline = false
+            return snapshot()
+        }
+        guard mediaDelta > 0 else { return snapshot() }
+        elapsed += mediaDelta / rate * speed
+        mediaTime = time
+        return snapshot(isAdvancing: true)
+    }
+
+    private func snapshot(isAdvancing: Bool = false) -> Frame {
+        Frame(mediaTime: mediaTime, elapsed: elapsed, alignment: alignment, isAdvancing: isAdvancing)
+    }
+
+    private func isContinuous(at time: Double, hostTime: Double) -> Bool {
+        guard Self.validTimes.contains(time), let position else { return false }
+        let delta = time - position.mediaTime
+        let possibleAdvance = max(0, hostTime - position.hostTime) * position.rate
+        return delta >= -Self.positionTolerance && delta <= possibleAdvance + Self.positionTolerance
+    }
+
+    private static let positionTolerance = 1.0 / 600
+    private static let validTimes = 0..<Double(Int32.max)
+}
+
+final class TimedDanmakuTimeline {
+    struct Label: Equatable {
         let text: String
         let x: CGFloat
         let lane: Int
@@ -89,52 +229,36 @@ private final class TimedDanmakuTimeline {
     private var laneAvailableAt = Array(repeating: CGFloat.zero, count: laneCount)
     private var distance: CGFloat = 0
     private var nextMediaTime: Double?
-    private var lastMediaTime: Double?
-    private var lastHostTime: Double?
+    private var lastAlignment: Int?
     private var lastFontSize: CGFloat?
     private var lastReduceMotion: Bool?
 
-    func reset(at mediaTime: Double) {
+    private func reset(at mediaTime: Double, distance: CGFloat) {
         entries.removeAll(keepingCapacity: true)
-        distance = 0
-        laneAvailableAt = Array(repeating: .zero, count: Self.laneCount)
-        nextMediaTime = mediaTime.isFinite && mediaTime >= 0 ? mediaTime : nil
-        lastMediaTime = nil
-        freeze()
+        laneAvailableAt = Array(repeating: distance, count: Self.laneCount)
+        nextMediaTime = mediaTime
     }
 
-    func freeze() {
-        lastHostTime = nil
-    }
-
-    func frame(items: [EpisodeDanmaku], mediaTime: Double, hostTime: Double, rate: Double, playing: Bool,
-               width: CGFloat, fontSize: CGFloat, reduceMotion: Bool, speed: Double,
+    func frame(items: [EpisodeDanmaku], playback: DanmakuPlaybackClock.Frame,
+               width: CGFloat, fontSize: CGFloat, reduceMotion: Bool,
                measure: (String) -> CGFloat) -> [Label] {
-        guard mediaTime.isFinite, mediaTime >= 0 else {
-            reset(at: mediaTime)
-            return []
+        guard let mediaTime = playback.mediaTime else { return [] }
+        distance = CGFloat(playback.elapsed) * Self.pointsPerSecond
+        if lastAlignment != playback.alignment {
+            reset(at: mediaTime, distance: distance)
+            lastAlignment = playback.alignment
         }
         if lastFontSize != fontSize || lastReduceMotion != reduceMotion {
-            reset(at: nextMediaTime ?? mediaTime)
+            reset(at: nextMediaTime ?? mediaTime, distance: distance)
             lastFontSize = fontSize
             lastReduceMotion = reduceMotion
         }
-
-        let wallDelta = lastHostTime.map { max(0, hostTime - $0) } ?? 0
-        let mediaDelta = mediaTime - (lastMediaTime ?? mediaTime)
-        if mediaDelta < 0 || (playing && lastHostTime != nil && mediaDelta > wallDelta * rate + 0.25) {
-            reset(at: mediaTime)
-        } else if playing && mediaDelta > 0 {
-            distance += CGFloat(wallDelta * speed) * Self.pointsPerSecond
-        }
-        lastMediaTime = mediaTime
-        lastHostTime = playing ? hostTime : nil
 
         entries.removeAll { entry in
             let lifetime = reduceMotion ? Self.staticDistance : width + entry.width
             return distance - entry.startDistance >= lifetime
         }
-        if playing, rate > 0, width > 0, mediaTime >= (nextMediaTime ?? mediaTime) {
+        if playback.isAdvancing, width > 0, mediaTime >= (nextMediaTime ?? mediaTime) {
             admit(items, from: nextMediaTime ?? mediaTime, through: mediaTime, reduceMotion: reduceMotion, measure: measure)
             nextMediaTime = mediaTime.nextUp
         }

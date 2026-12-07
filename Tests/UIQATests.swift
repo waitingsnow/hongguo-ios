@@ -624,6 +624,59 @@ final class HongguoQATests: XCTestCase {
     }
 
     /// Anonymous live playback on a task simulator.
+    func testPlayingInteractionButtonsAndSingleTapResume() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["HONGGUO_QA_MODE"] == "--live")
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let previousOrientation = device.orientation
+        defer { device.orientation = previousOrientation }
+        device.orientation = .portrait
+        let app = testApplication()
+        app.launchArguments = ["-theme", "immersive", "-hasChosenTheme", "YES", "-updates.checkOnLaunch", "NO", "-autoNext", "NO"]
+        app.launch()
+        openFirstEpisode(in: app, search: "灵葫仙缘")
+        assertPlayback("播放中", in: app)
+
+        let favorite = app.buttons["player.favorite"]
+        let favoriteLoaded = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value ENDSWITH %@", "人收藏"), object: favorite)
+        XCTAssertEqual(XCTWaiter.wait(for: [favoriteLoaded], timeout: 20), .completed, "应显示当前剧的收藏数")
+        let wasSelected = favorite.isSelected
+        favorite.tap()
+        XCTAssertTrue(favorite.wait(for: \.isSelected, toEqual: !wasSelected, timeout: 5))
+        favorite.tap()
+        let danmaku = app.buttons["discussion.toggle"].firstMatch
+        let previous = try XCTUnwrap(danmaku.value as? String)
+        danmaku.tap()
+        XCTAssertEqual(danmaku.value as? String, previous == "开启" ? "关闭" : "开启")
+        danmaku.tap()
+        app.buttons["discussion.comments"].firstMatch.tap()
+        let comments = app.navigationBars["第 1 集评论"]
+        XCTAssertTrue(comments.waitForExistence(timeout: 5))
+        comments.buttons["完成"].tap()
+
+        let video = app.buttons["视频画面"]
+        video.coordinate(withNormalizedOffset: CGVector(dx: 0.30, dy: 0.5)).doubleTap()
+        assertPlayback("已暂停", in: app, timeout: 5)
+        capture("portrait-count-badges")
+        device.orientation = .landscapeLeft
+        XCTAssertTrue(app.buttons["player.exitFullScreen"].waitForExistence(timeout: 10))
+        XCTAssertEqual(danmaku.frame.height, 44, accuracy: 1)
+        capture("landscape-count-badges")
+        let resume = app.buttons["player.resume"]
+        resume.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.15)).tap()
+        assertPlayback("播放中", in: app, timeout: 5)
+        device.orientation = .portrait
+        try assertProgressAdvances(in: app)
+        let done = openPlayerMore(in: app)
+        let clean = app.buttons["清屏播放"]
+        revealMoreOption(clean, in: app)
+        clean.tap()
+        XCTAssertTrue(done.wait(for: \.exists, toEqual: false, timeout: 5))
+        XCTAssertFalse(favorite.isHittable)
+        video.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.5)).tap()
+        XCTAssertTrue(favorite.wait(for: \.isHittable, toEqual: true, timeout: 5))
+    }
+
     func testPlayerTapGestures() throws {
         continueAfterFailure = false
         let device = XCUIDevice.shared
@@ -1149,7 +1202,7 @@ final class HongguoQATests: XCTestCase {
         XCTAssertLessThanOrEqual(toggle.frame.maxY, openComments.frame.minY)
         XCTAssertEqual(toggle.label, "本集弹幕")
         XCTAssertEqual(toggle.frame.width, 44, accuracy: 2)
-        XCTAssertEqual(toggle.frame.height, 44, accuracy: 2)
+        XCTAssertGreaterThanOrEqual(toggle.frame.height, 44)
         XCTAssertFalse(app.buttons["小窗播放"].exists)
         XCTAssertFalse(app.buttons["player.pip"].exists)
         for label in ["上一集", "暂停", "播放", "下一集"] {

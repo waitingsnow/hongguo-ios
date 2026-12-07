@@ -5,6 +5,7 @@ struct DiscussionEpisode: Hashable {
     let seriesID: String
     let episodeID: String
     let number: Int
+    var detailFavoriteCount: Int? = nil
 }
 
 enum CommentDanmakuPreference {
@@ -43,7 +44,7 @@ struct DiscussionControls: View {
         } ?? "暂未取得数量"
         Group {
             Button { enabled.toggle() } label: {
-                InteractionButtonIcon(symbol: AppSymbol.danmaku(available && enabled), count: danmakuCount)
+                InteractionButtonIcon(symbol: AppSymbol.danmaku(available && enabled), count: danmakuCount, lowerBound: danmakuSource.isLowerBound)
                     .opacity(available ? 1 : 0.45)
             }
             .disabled(!available)
@@ -62,7 +63,7 @@ struct DiscussionControls: View {
 }
 
 private enum EpisodeDanmakuSource: Equatable, EnvironmentKey {
-    case inactive, loading, native(Int?), commentPreview
+    case inactive, loading, native(total: Int?, minimum: Int), commentPreview
     static let defaultValue: Self = .inactive
 
     func isAvailable(_ preview: EpisodeCommentPreview?) -> Bool {
@@ -75,10 +76,15 @@ private enum EpisodeDanmakuSource: Equatable, EnvironmentKey {
 
     func count(_ preview: EpisodeCommentPreview?) -> Int? {
         switch self {
-        case .native(let total): total
+        case .native(let total, let minimum): total ?? (minimum > 0 ? minimum : nil)
         case .commentPreview: preview?.playableDanmakuCount
         case .inactive, .loading: nil
         }
+    }
+
+    var isLowerBound: Bool {
+        if case .native(nil, let minimum) = self { return minimum > 0 }
+        return false
     }
 }
 
@@ -93,6 +99,7 @@ private struct EpisodeDanmakuWindow {
     let episode: DiscussionEpisode
     var pages: [EpisodeDanmakuPage] = []
     var total: Int?
+    var minimum = 0
     var items: [EpisodeDanmaku] = []
     var unavailable = false
 
@@ -116,6 +123,7 @@ private struct EpisodeDanmakuWindow {
         total = page.totalCount ?? total
         var seen = Set<String>()
         items = pages.flatMap(\.items).filter { seen.insert($0.id).inserted }.sorted { $0.offsetMs < $1.offsetMs }
+        minimum = max(minimum, items.count)
         unavailable = false
     }
 }
@@ -178,11 +186,17 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
         return preview
     }
 
+    private var currentFavoriteCount: (seriesID: String, count: Int)? {
+        guard let episode else { return nil }
+        if let count = episode.detailFavoriteCount { return (episode.seriesID, count) }
+        return seriesFavoriteCount?.seriesID == episode.seriesID ? seriesFavoriteCount : nil
+    }
+
     private var danmakuSource: EpisodeDanmakuSource {
         guard let episode else { return .inactive }
         guard let timeline, timeline.episode == episode else { return .loading }
         if timeline.unavailable { return .commentPreview }
-        return timeline.pages.isEmpty ? .loading : .native(timeline.total)
+        return timeline.pages.isEmpty ? .loading : .native(total: timeline.total, minimum: timeline.minimum)
     }
 
     private struct TimelineRequest: Equatable {
@@ -194,7 +208,7 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
     func body(content: Content) -> some View {
         content.environment(\.episodeCommentPreview, preview)
         .environment(\.episodeDanmakuSource, danmakuSource)
-        .environment(\.discussionSeriesFavoriteCount, seriesFavoriteCount?.seriesID == episode?.seriesID ? seriesFavoriteCount : nil)
+        .environment(\.discussionSeriesFavoriteCount, currentFavoriteCount)
         .overlay(alignment: .top) {
             if enabled, foreground, !hideDanmaku, !presented, let player {
                 Group {
@@ -204,7 +218,7 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
                         CommentDanmaku(comments: preview.items, player: player)
                     }
                 }.id(episode).padding(danmakuInsets)
-                    .allowsHitTesting(false).accessibilityHidden(true)
+                    .allowsHitTesting(false).accessibilityHidden(true).transition(.opacity)
             }
         }
         .task(id: TimelineRequest(episode: foreground && !hideDanmaku ? episode : nil, player: player.map(ObjectIdentifier.init), enabled: enabled)) {
@@ -219,6 +233,13 @@ private struct EpisodeDiscussionPresentation: ViewModifier {
             }
             result = nil
             await loadPreview(target)
+        }
+        .task(id: foreground ? episode?.seriesID : nil) {
+            guard foreground, let target = episode, target.detailFavoriteCount == nil,
+                  seriesFavoriteCount?.seriesID != target.seriesID,
+                  let count = try? await EpisodeDanmakuAPI.shared.favoriteCount(seriesID: target.seriesID),
+                  !Task.isCancelled else { return }
+            seriesFavoriteCount = (target.seriesID, count)
         }
         .onChange(of: presented) { _, open in
             if open, case .failed = outcome { retry += 1 }
@@ -368,15 +389,12 @@ extension View {
     }
 }
 
-private struct CommentDanmaku: View {
+struct CommentDanmaku: View {
     let comments: [EpisodeComment]
     let player: AVPlayer
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(CommentDanmakuPreference.fontSizeKey) private var fontSize: CommentDanmakuPreference.FontSize = .standard
     @AppStorage(CommentDanmakuPreference.scrollSpeedKey) private var scrollSpeed: CommentDanmakuPreference.ScrollSpeed = .standard
-    @State private var elapsed: TimeInterval = 0
-    @State private var startedAt: TimeInterval?
-
     var body: some View {
         let labels = ForEach(comments) { comment in
             Text(verbatim: String(comment.singleLineText.prefix(70)))
@@ -384,51 +402,44 @@ private struct CommentDanmaku: View {
                 .fixedSize().shadow(color: .black, radius: 1.5, y: 1)
                 .padding(2).tag(comment.id)
         }
-        let lanes = reduceMotion ? 1 : min(3, comments.count)
+        let lanes = min(reduceMotion ? 1 : 3, comments.count)
         let laneHeight = fontSize.points + 11
-        TimelineView(.animation(minimumInterval: reduceMotion ? 0.5 : nil, paused: startedAt == nil)) { _ in
-            let seconds = elapsed + (startedAt.map { (CACurrentMediaTime() - $0) * scrollSpeed.multiplier } ?? 0)
+        DanmakuAnimation(player: player, minimumInterval: reduceMotion ? 0.5 : nil,
+                         speed: scrollSpeed.multiplier) { frame in
+            let placements = Self.placements(at: frame, commentCount: comments.count, reduceMotion: reduceMotion)
             Canvas { context, size in
-                guard lanes > 0 else { return }
-                let spacing = reduceMotion ? 6.0 : 10.0 / Double(lanes)
-                let latest = Int(seconds / spacing)
-                for index in max(0, latest - lanes + 1)...latest {
-                    let id = comments[index % comments.count].id
+                for placement in placements {
+                    let id = comments[placement.commentIndex].id
                     guard let label = context.resolveSymbol(id: id) else { continue }
-                    let width = label.size.width
-                    let phase = (seconds - Double(index) * spacing) / (spacing * Double(lanes))
-                    let entryX = size.width - min(width, 44)
-                    let x = reduceMotion ? 12 : entryX - phase * (entryX + width + 12)
-                    let y = CGFloat(index % lanes) * laneHeight
-                    context.draw(label, at: CGPoint(x: x, y: y), anchor: .topLeading)
+                    let positionX = placement.x(in: size.width, labelWidth: label.size.width)
+                    context.draw(label, at: CGPoint(x: positionX, y: CGFloat(placement.lane) * laneHeight),
+                                 anchor: .topLeading)
                 }
             } symbols: { labels }
             .frame(height: CGFloat(lanes) * laneHeight + 2).clipped()
         }
-        .onChange(of: player, initial: true) { _, _ in alignToVideo() }
-        .onChange(of: scrollSpeed) { previousSpeed, _ in
-            guard let start = startedAt else { return }
-            let now = CACurrentMediaTime()
-            elapsed += (now - start) * previousSpeed.multiplier
-            startedAt = now
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemTimeJumped)) { event in
-            if let item = event.object as? AVPlayerItem, item === player.currentItem { alignToVideo() }
-        }
-        .onReceive(player.publisher(for: \.timeControlStatus).removeDuplicates().receive(on: RunLoop.main)) { _ in
-            let now = CACurrentMediaTime()
-            if player.timeControlStatus == .playing {
-                if startedAt == nil { startedAt = now }
-            } else if let start = startedAt {
-                elapsed += (now - start) * scrollSpeed.multiplier
-                startedAt = nil
-            }
+    }
+
+    struct Placement: Equatable {
+        let commentIndex: Int
+        let lane: Int
+        let phase: Double?
+
+        func x(in width: CGFloat, labelWidth: CGFloat) -> CGFloat {
+            guard let phase else { return 12 }
+            let entryX = width - min(labelWidth, 44)
+            return entryX - phase * (entryX + labelWidth + 12)
         }
     }
 
-    private func alignToVideo() {
-        let seconds = player.currentTime().seconds
-        elapsed = seconds.isFinite && seconds >= 0 && seconds < Double(Int32.max) ? seconds * scrollSpeed.multiplier : 0
-        startedAt = player.timeControlStatus == .playing ? CACurrentMediaTime() : nil
+    static func placements(at frame: DanmakuPlaybackClock.Frame, commentCount: Int, reduceMotion: Bool) -> [Placement] {
+        let lanes = min(reduceMotion ? 1 : 3, commentCount)
+        guard frame.mediaTime != nil, lanes > 0 else { return [] }
+        let spacing = reduceMotion ? 6.0 : 10.0 / Double(lanes)
+        let latest = Int(frame.elapsed / spacing)
+        return (max(0, latest - lanes + 1)...latest).map { index in
+            let phase = reduceMotion ? nil : (frame.elapsed - Double(index) * spacing) / (spacing * Double(lanes))
+            return Placement(commentIndex: index % commentCount, lane: index % lanes, phase: phase)
+        }
     }
 }

@@ -1,4 +1,3 @@
-import CoreFoundation
 import Foundation
 
 struct EpisodeComment: Identifiable, Equatable, Sendable {
@@ -168,7 +167,7 @@ enum EpisodeDiscussionAPI {
               ProtocolJSON.identifier(page["vid"]) == episodeID else { throw ReadError.unexpectedPage }
         guard ProtocolJSON.bool(page["isSuccess"], default: true) else { throw ReadError.unsuccessfulPage }
         let seriesSocial = try? previewFields(page["seriesSocialInfo"])
-        let seriesFavoriteCount = interactionCount(seriesSocial?["series_favorite_count"])
+        let seriesFavoriteCount = ProtocolJSON.nonnegativeCount(seriesSocial?["series_favorite_count"])
         let social = try previewFields(page["episodeSocialInfo"])
         let preview = try previewFields(social["reviews"])
         let reviews: [Any]
@@ -194,15 +193,9 @@ enum EpisodeDiscussionAPI {
             return EpisodeComment(id: id, text: text, author: author)
         }
         guard reviews.isEmpty || containsTextField else { throw ReadError.unexpectedPage }
-        let total = interactionCount(preview["total_count"])
+        let total = ProtocolJSON.nonnegativeCount(preview["total_count"])
         let validTotal = total.flatMap { count in count >= items.count && (count > 0 || reviews.isEmpty) ? count : nil }
         return EpisodeCommentPreview(items: items, totalCount: validTotal, seriesFavoriteCount: seriesFavoriteCount)
-    }
-
-    private static func interactionCount(_ value: Any?) -> Int? {
-        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
-        guard let count = Int(ProtocolJSON.text(value)), count >= 0 else { return nil }
-        return count
     }
 
     private static func previewFields(_ value: Any?) throws -> [String: Any] {

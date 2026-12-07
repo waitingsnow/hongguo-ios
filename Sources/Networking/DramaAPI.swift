@@ -285,7 +285,8 @@ actor DramaAPI {
             }.sorted { $0.index < $1.index }
             guard !episodes.isEmpty else { throw HGError.message("暂未取得分集列表") }
             let updated = Drama(id: drama.id, title: firstText(video["series_title"], drama.title), coverURL: cleanURL(firstText(video["series_cover"], drama.coverURL)), summary: intro.isEmpty ? drama.summary : intro, episodeCount: max(episodes.count, ProtocolJSON.integer(video["episode_cnt"])))
-            let result = DramaDetail(drama: updated, episodes: episodes, cast: castMembers(video))
+            let result = DramaDetail(drama: updated, episodes: episodes, cast: castMembers(video),
+                                     favoriteCount: ProtocolJSON.nonnegativeCount(video["followed_cnt"]))
             cacheDetail(result)
             return result
         } catch {

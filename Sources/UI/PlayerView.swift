@@ -181,6 +181,7 @@ struct PlayerScreen: View {
         let pictureOffsetX = safePicture.map { $0.midX - size.width / 2 } ?? 0
         let dockInteractions = layout.overlapsInteractionColumn(picture)
         return ZStack {
+            Color.clear.allowsHitTesting(false).accessibilityHidden(true)
             if inlineForeground, let start = seekDragStart, session.duration > 0 {
                 SeekDragBadge(target: session.previewPosition, duration: session.duration, delta: session.previewPosition - start)
                     .offset(x: pictureOffsetX, y: pictureOffsetY)
@@ -224,7 +225,7 @@ struct PlayerScreen: View {
                 }
             }
             .offset(x: surface.pipActive ? 0 : pictureOffsetX, y: surface.pipActive ? 0 : pictureOffsetY)
-            .zIndex(2)
+            .zIndex(3)
             if !chromeHidden {
                 VStack(spacing: 0) {
                     topBar
@@ -249,7 +250,7 @@ struct PlayerScreen: View {
                     .padding(.trailing, picture == nil ? 20 : 66).padding(.top, picture == nil ? 58 : 4)
             }
         }
-        .episodeDiscussion(DiscussionEpisode(seriesID: session.detail.drama.id, episodeID: session.episode.id, number: session.episode.index),
+        .episodeDiscussion(DiscussionEpisode(seriesID: session.detail.drama.id, episodeID: session.episode.id, number: session.episode.index, detailFavoriteCount: session.detail.favoriteCount),
                            player: session.player, foreground: inlineForeground,
                            hideDanmaku: explicitCleanScreen,
                            danmakuInsets: layout.danmakuInsets(around: picture),
@@ -806,8 +807,8 @@ struct PlayerScreen: View {
     private var resumeButton: some View {
         Button(action: session.toggle) {
             Image(systemName: "play.fill").font(.system(size: 40, weight: .semibold))
-                .shadow(radius: 4).frame(width: 64, height: 64)
-        }.buttonStyle(.plain).accessibilityLabel("继续播放")
+                .shadow(radius: 4).frame(width: 64, height: 64).contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityLabel("继续播放").accessibilityIdentifier("player.resume")
     }
 
     private func errorPanel(_ message: String) -> some View {

@@ -72,6 +72,19 @@ actor EpisodeDanmakuAPI {
 
     private init() {}
 
+    private func sharedClient() throws -> OpenhongguoClient {
+        if let client { return client }
+        let sdk = try OpenhongguoClient.create(options: ClientOptions(retryAttempts: 1, deviceResets: 0))
+        client = sdk
+        return sdk
+    }
+
+    func favoriteCount(seriesID: String) async throws -> Int? {
+        guard ProtocolJSON.identifier(seriesID) != nil else { throw ReadError.invalidIdentifier }
+        let series = try await sharedClient().getSeries(seriesID)
+        return series.id == seriesID && series.followCount > 0 ? series.followCount : nil
+    }
+
     func page(seriesID: String, episodeID: String, position: Position) async throws -> EpisodeDanmakuPage {
         try Task.checkCancellation()
         guard ProtocolJSON.identifier(seriesID) != nil, ProtocolJSON.identifier(episodeID) != nil else {
@@ -86,9 +99,7 @@ actor EpisodeDanmakuAPI {
             guard !cursor.isEmpty else { throw ReadError.invalidPosition }
             options = DanmakuOptions(cursor: cursor)
         }
-        let sdk = try client ?? OpenhongguoClient.create(options: ClientOptions(retryAttempts: 1, deviceResets: 0))
-        client = sdk
-        let page = try await sdk.listDanmaku(seriesID, episodeId: episodeID, options: options)
+        let page = try await sharedClient().listDanmaku(seriesID, episodeId: episodeID, options: options)
         try Task.checkCancellation()
         return EpisodeDanmakuPage(page, previousCursor: options.cursor)
     }

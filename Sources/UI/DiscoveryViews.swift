@@ -266,7 +266,7 @@ private struct ImmersiveFeed: View {
                 }.padding(.top, insets.top).padding(.leading, insets.leading).padding(.trailing, insets.trailing)
             }.ignoresSafeArea()
             .episodeDiscussion(preview.detail.flatMap { detail in
-                detail.episodes.first.map { DiscussionEpisode(seriesID: detail.drama.id, episodeID: $0.id, number: $0.index) }
+                detail.episodes.first.map { DiscussionEpisode(seriesID: detail.drama.id, episodeID: $0.id, number: $0.index, detailFavoriteCount: detail.favoriteCount) }
             }, player: preview.player,
                foreground: visible && scenePhase == .active && model.playback == nil && detailDrama == nil,
                hideDanmaku: preview.isScrolling || (current != nil && preview.dramaID != current),

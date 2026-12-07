@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import CoreFoundation
 import Foundation
 
 enum ProtocolJSON {
@@ -55,6 +56,11 @@ enum ProtocolJSON {
         return ""
     }
     static func integer(_ value: Any?) -> Int { Int(text(value)) ?? 0 }
+    static func nonnegativeCount(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        guard let count = Int(text(value)), count >= 0 else { return nil }
+        return count
+    }
     static func bool(_ value: Any?, default fallback: Bool = false) -> Bool {
         if let boolean = value as? Bool { return boolean }
         switch text(value).lowercased() { case "true", "1": return true; case "false", "0": return false; default: return fallback }
